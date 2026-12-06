@@ -15,6 +15,9 @@ Low-latency macOS userspace USB X-Input (XUSB) bridge written in Swift.
 - **Auto-detects generic X-Input controllers**: Matches standard USB XUSB interfaces (`0xFF / 0x5D / 0x01`) without hardcoding VID/PID lists, with automatic left-stick-to-D-pad fallback and Player 1 LED init.
 - **Multi-controller & hotplug**: Automatically attaches/detaches multiple controllers as you plug or unplug them, with global and per-controller enable/disable toggles.
 - **Low-latency hot path**: Keeps 4 DMA buffers permanently queued on the USB Interrupt IN pipe (`.userInteractive` QoS, App Nap disabled via `.latencyCritical`) and decodes 20-byte XUSB packets with zero heap allocations.
+- **Menu bar app (`MacXInput.app`)**: Lightweight AppKit status item for switching output modes, toggling individual controllers, and live-reloading `~/.config/macxinput/keymap.json`.
+- **CrossOver / Wine XInput bridge**: 4-player lock-free seqlock shared memory (`/tmp/macxinput.shm`) paired with a lightweight Windows `xinput1_4.dll` and automated bottle install/uninstall scripts.
+- **CLI tool (`macxinput`)**: Includes `list`, real-time input/latency `monitor`, `keyboard`, and `bridge` subcommands.
 
 ## Quick Start
 
