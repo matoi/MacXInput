@@ -13,9 +13,52 @@ public struct XUSBDeviceInfo: Sendable {
   public let productName: String
   public let vendorName: String
   public let exclusiveOwner: String?
+  /// Trimmed USB serial number, or `nil` when the device does not expose one.
+  public let serialNumber: String?
+
+  public init(
+    index: Int,
+    vendorID: UInt16,
+    productID: UInt16,
+    locationID: UInt32,
+    interfaceNumber: UInt8,
+    productName: String,
+    vendorName: String,
+    exclusiveOwner: String?,
+    serialNumber: String?
+  ) {
+    self.index = index
+    self.vendorID = vendorID
+    self.productID = productID
+    self.locationID = locationID
+    self.interfaceNumber = interfaceNumber
+    self.productName = productName
+    self.vendorName = vendorName
+    self.exclusiveOwner = exclusiveOwner
+    self.serialNumber = Self.normalizedSerialNumber(serialNumber)
+  }
 
   public var vidPidString: String {
     String(format: "%04X:%04X", vendorID, productID)
+  }
+
+  /// Stable key used to persist per-controller output modes.
+  ///
+  /// Serial numbers disambiguate otherwise identical controllers:
+  /// - With serial: `VID:PID:if=<N>:sn=<serial>`
+  /// - Without serial: `VID:PID:if=<N>`
+  public var persistenceKey: String {
+    let base = "\(vidPidString):if=\(interfaceNumber)"
+    guard let serialNumber else { return base }
+    return "\(base):sn=\(serialNumber)"
+  }
+
+  /// Trims surrounding whitespace and treats an empty result as no serial number.
+  public static func normalizedSerialNumber(_ raw: String?) -> String? {
+    guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !trimmed.isEmpty
+    else { return nil }
+    return trimmed
   }
 }
 
@@ -58,6 +101,7 @@ public enum XUSBDeviceDiscovery {
       let productName = stringProperty(service, "USB Product Name") ?? "Unknown X-Input Controller"
       let vendorName = stringProperty(service, "USB Vendor Name") ?? "Unknown Vendor"
       let exclusiveOwner = stringProperty(service, "UsbExclusiveOwner")
+      let serialNumber = findSerialNumber(startingAt: service)
 
       result.append(
         XUSBDeviceInfo(
@@ -68,7 +112,8 @@ public enum XUSBDeviceDiscovery {
           interfaceNumber: interfaceNumber,
           productName: productName,
           vendorName: vendorName,
-          exclusiveOwner: exclusiveOwner
+          exclusiveOwner: exclusiveOwner,
+          serialNumber: serialNumber
         )
       )
     }
@@ -115,6 +160,29 @@ public enum XUSBDeviceDiscovery {
   private static func stringProperty(_ service: io_service_t, _ key: String) -> String? {
     IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?
       .takeRetainedValue() as? String
+  }
+
+  /// Searches the interface and its ancestors for `USB Serial Number`.
+  ///
+  /// USB serial numbers are usually published on the parent USB device node rather than the
+  /// interface node, so a bounded recursive parent walk is required.
+  private static func findSerialNumber(
+    startingAt service: io_service_t,
+    depth: Int = 0
+  ) -> String? {
+    if let raw = stringProperty(service, "USB Serial Number"),
+      let normalized = XUSBDeviceInfo.normalizedSerialNumber(raw)
+    {
+      return normalized
+    }
+    guard depth < 8 else { return nil }
+
+    var parent: io_registry_entry_t = 0
+    guard IORegistryEntryGetParentEntry(service, kIOServicePlane, &parent) == KERN_SUCCESS,
+      parent != 0
+    else { return nil }
+    defer { IOObjectRelease(parent) }
+    return findSerialNumber(startingAt: parent, depth: depth + 1)
   }
 }
 

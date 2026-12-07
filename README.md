@@ -15,7 +15,7 @@ Low-latency macOS userspace USB X-Input (XUSB) bridge written in Swift.
 - **Auto-detects generic X-Input controllers**: Matches standard USB XUSB interfaces (`0xFF / 0x5D / 0x01`) without hardcoding VID/PID lists, with automatic left-stick-to-D-pad fallback and Player 1 LED init.
 - **Multi-controller & hotplug**: Automatically attaches/detaches multiple controllers as you plug or unplug them, with global and per-controller enable/disable toggles.
 - **Low-latency hot path**: Keeps 4 DMA buffers permanently queued on the USB Interrupt IN pipe (`.userInteractive` QoS, App Nap disabled via `.latencyCritical`) and decodes 20-byte XUSB packets with zero heap allocations.
-- **Menu bar app (`MacXInput.app`)**: Lightweight AppKit status item for switching output modes, toggling individual controllers, and live-reloading `~/.config/macxinput/keymap.json`.
+- **Menu bar app (`MacXInput.app`)**: Lightweight AppKit status item with per-controller output mode submenus, individual enable/disable toggles, and live-reloading `~/.config/macxinput/keymap.json`.
 - **CrossOver / Wine XInput bridge**: 4-player lock-free seqlock shared memory (`/tmp/macxinput.shm`) paired with a lightweight Windows `xinput1_4.dll` and automated bottle install/uninstall scripts.
 - **CLI tool (`macxinput`)**: Includes `list`, real-time input/latency `monitor`, `keyboard`, and `bridge` subcommands.
 
@@ -50,12 +50,36 @@ Allows 64-bit Windows games inside CrossOver/Wine (such as *Street Fighter 6*) t
    ```
    *(Using `native,builtin` keeps 32-bit Steam working with Wine's builtin 32-bit DLLs while 64-bit games use the native bridge DLL.)*
 3. In Steam, disable **Steam Input** for the target game if it intercepts controller input.
-4. In the `MacXInput.app` menu bar, switch **Output Mode** to **CrossOver XInput (Shared Memory)**.
+4. In the `MacXInput.app` menu bar, open the target controller under **Controllers** and select **CrossOver XInput (Shared Memory)**.
 
 > [!CAUTION]
 > Replacing `xinput*.dll` inside a CrossOver bottle is intended for Wine/CrossOver environments only. Use at your own discretion with online games that enforce strict anti-cheat or tamper policies.
 
-### 3. CLI
+### 3. Per-Controller Output Mode & Settings
+
+Each connected controller can use a different output backend. In the menu bar, open **Controllers**, then the controller's submenu:
+
+- **Enabled** — toggle this controller without affecting others.
+- **Keyboard (CGEvent)** — send macOS key events through the current keymap.
+- **CrossOver XInput (Shared Memory)** — expose a native XInput player slot (`P1`–`P4`) to CrossOver/Wine.
+
+The parent controller item shows the active mode, for example `[Keyboard]` or `[XInput P1]`. Switching one controller's mode stops and re-attaches only that controller; other controllers keep running. Reloading the keymap re-attaches only keyboard-mode controllers. The shared memory bridge stays alive while at least one controller is in CrossOver XInput mode and is released when none remain.
+
+Per-controller modes are saved to `~/.config/macxinput/settings.json`:
+
+```json
+{
+  "defaultOutputMode" : "keyboard",
+  "outputModes" : {
+    "045E:028E:if=0:sn=ABC123" : "crossoverXInput",
+    "045E:028E:if=0:sn=DEF456" : "keyboard"
+  }
+}
+```
+
+Entries are keyed by `VID:PID:if=<N>:sn=<serial>` when the USB serial number is available, or `VID:PID:if=<N>` when it is not. Controllers with the same VID:PID and no serial number (or duplicate serial numbers) share the same persisted entry, so the last saved mode applies after restart; while the app is running, each connected controller still has its own independent in-session override.
+
+### 4. CLI
 
 ```bash
 swift build -c release

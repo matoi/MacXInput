@@ -10,7 +10,6 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
   private var manager: XUSBControllerManager!
   private var latestSnapshots: [ManagedControllerSnapshot] = []
   private var globalEnabled: Bool = true
-  private var outputMode: OutputMode = .keyboard
   private var configURL: URL {
     FileManager.default.homeDirectoryForCurrentUser
       .appendingPathComponent(".config/macxinput/keymap.json")
@@ -19,6 +18,7 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
   func applicationDidFinishLaunching(_ notification: Notification) {
     ensureConfigFileExists()
     let profile = loadProfileOrDefault()
+    let settings = (try? ControllerSettings.load()) ?? ControllerSettings()
 
     statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     updateStatusIcon()
@@ -27,13 +27,12 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     menu.delegate = self
     statusItem.menu = menu
 
-    manager = XUSBControllerManager(profile: profile, outputMode: outputMode) {
-      [weak self] snapshots, enabled, mode in
+    manager = XUSBControllerManager(profile: profile, settings: settings) {
+      [weak self] snapshots, enabled in
       Task { @MainActor [weak self] in
         guard let self else { return }
         self.latestSnapshots = snapshots
         self.globalEnabled = enabled
-        self.outputMode = mode
         self.updateStatusIcon()
       }
     }
@@ -73,30 +72,6 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     menu.addItem(.separator())
 
-    let modeHeader = NSMenuItem(title: "Output Mode", action: nil, keyEquivalent: "")
-    modeHeader.isEnabled = false
-    menu.addItem(modeHeader)
-
-    let keyboardModeItem = NSMenuItem(
-      title: "Keyboard (CGEvent)",
-      action: #selector(selectKeyboardMode),
-      keyEquivalent: ""
-    )
-    keyboardModeItem.target = self
-    keyboardModeItem.state = outputMode == .keyboard ? .on : .off
-    menu.addItem(keyboardModeItem)
-
-    let crossoverModeItem = NSMenuItem(
-      title: "CrossOver XInput (Shared Memory)",
-      action: #selector(selectCrossOverMode),
-      keyEquivalent: ""
-    )
-    crossoverModeItem.target = self
-    crossoverModeItem.state = outputMode == .crossoverXInput ? .on : .off
-    menu.addItem(crossoverModeItem)
-
-    menu.addItem(.separator())
-
     let sectionTitle = NSMenuItem(title: "Controllers", action: nil, keyEquivalent: "")
     sectionTitle.isEnabled = false
     menu.addItem(sectionTitle)
@@ -107,28 +82,31 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
       menu.addItem(emptyItem)
     } else {
       for snapshot in latestSnapshots {
+        let modeLabel = "[\(outputModeLabel(for: snapshot))]"
+        let baseName = "\(snapshot.vendorName) \(snapshot.productName) (\(snapshot.vidPidString))"
         let title: String
         if let error = snapshot.errorMessage {
-          title = "\(snapshot.displayName) — Error: \(error)"
+          title = "\(modeLabel) \(baseName) — Error: \(error)"
         } else {
-          title = snapshot.displayName
+          title = "\(modeLabel) \(baseName)"
         }
-        let item = NSMenuItem(
-          title: title,
-          action: snapshot.errorMessage == nil ? #selector(toggleController(_:)) : nil,
-          keyEquivalent: ""
-        )
-        item.target = self
+
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         item.representedObject = snapshot.id
         item.state = (snapshot.errorMessage == nil && snapshot.isEnabled) ? .on : .off
-        item.isEnabled = snapshot.errorMessage == nil
+        item.submenu = makeControllerMenu(for: snapshot)
         menu.addItem(item)
       }
     }
 
     menu.addItem(.separator())
 
-    if outputMode == .keyboard && !AXIsProcessTrusted() {
+    let connectedSnapshots = latestSnapshots.filter { $0.errorMessage == nil }
+    let keyboardModeInUse = connectedSnapshots.contains { $0.outputMode == .keyboard }
+    let defaultKeyboardWithoutControllers =
+      connectedSnapshots.isEmpty && (manager?.defaultOutputMode ?? .keyboard) == .keyboard
+
+    if !AXIsProcessTrusted() && (keyboardModeInUse || defaultKeyboardWithoutControllers) {
       let axItem = NSMenuItem(
         title: "Grant Accessibility Permission...",
         action: #selector(openAccessibilitySettings),
@@ -166,6 +144,59 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     menu.addItem(quitItem)
   }
 
+  private func outputModeLabel(for snapshot: ManagedControllerSnapshot) -> String {
+    switch snapshot.outputMode {
+    case .keyboard:
+      return "Keyboard"
+    case .crossoverXInput:
+      if let playerSlot = snapshot.playerSlot {
+        return "XInput P\(playerSlot + 1)"
+      }
+      return "XInput"
+    }
+  }
+
+  private func makeControllerMenu(for snapshot: ManagedControllerSnapshot) -> NSMenu {
+    let submenu = NSMenu()
+
+    let enabledItem = NSMenuItem(
+      title: "Enabled",
+      action: #selector(toggleController(_:)),
+      keyEquivalent: ""
+    )
+    enabledItem.target = self
+    enabledItem.representedObject = snapshot.id
+    enabledItem.state = (snapshot.errorMessage == nil && snapshot.isEnabled) ? .on : .off
+    enabledItem.isEnabled = snapshot.errorMessage == nil
+    submenu.addItem(enabledItem)
+
+    submenu.addItem(.separator())
+
+    let keyboardItem = NSMenuItem(
+      title: "Keyboard (CGEvent)",
+      action: #selector(selectControllerMode(_:)),
+      keyEquivalent: ""
+    )
+    keyboardItem.target = self
+    keyboardItem.representedObject = snapshot.id
+    keyboardItem.tag = 0
+    keyboardItem.state = snapshot.outputMode == .keyboard ? .on : .off
+    submenu.addItem(keyboardItem)
+
+    let crossoverItem = NSMenuItem(
+      title: "CrossOver XInput (Shared Memory)",
+      action: #selector(selectControllerMode(_:)),
+      keyEquivalent: ""
+    )
+    crossoverItem.target = self
+    crossoverItem.representedObject = snapshot.id
+    crossoverItem.tag = 1
+    crossoverItem.state = snapshot.outputMode == .crossoverXInput ? .on : .off
+    submenu.addItem(crossoverItem)
+
+    return submenu
+  }
+
   private func updateStatusIcon() {
     guard let button = statusItem?.button else { return }
     let hasActive = globalEnabled && latestSnapshots.contains { $0.errorMessage == nil && $0.isEnabled }
@@ -180,12 +211,10 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     manager.setGlobalEnabled(!globalEnabled)
   }
 
-  @objc private func selectKeyboardMode() {
-    manager.setOutputMode(.keyboard)
-  }
-
-  @objc private func selectCrossOverMode() {
-    manager.setOutputMode(.crossoverXInput)
+  @objc private func selectControllerMode(_ sender: NSMenuItem) {
+    guard let id = sender.representedObject as? ControllerID else { return }
+    let mode: OutputMode = sender.tag == 1 ? .crossoverXInput : .keyboard
+    manager.setOutputMode(mode, for: id)
   }
 
   @objc private func toggleController(_ sender: NSMenuItem) {

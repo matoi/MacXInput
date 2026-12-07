@@ -161,6 +161,220 @@ struct KeyMapTests {
   }
 }
 
+private func makeTestDevice(
+  locationID: UInt32,
+  interfaceNumber: UInt8 = 0,
+  serialNumber: String? = nil
+) -> XUSBDeviceInfo {
+  XUSBDeviceInfo(
+    index: 0,
+    vendorID: 0x045E,
+    productID: 0x028E,
+    locationID: locationID,
+    interfaceNumber: interfaceNumber,
+    productName: "Test Controller",
+    vendorName: "Microsoft",
+    exclusiveOwner: nil,
+    serialNumber: serialNumber
+  )
+}
+
+@Suite("ControllerSettings & Persistence Tests")
+struct ControllerSettingsTests {
+  @Test("Builds persistence keys with and without serial numbers")
+  func persistenceKeyGeneration() {
+    let withSerial = makeTestDevice(locationID: 1, serialNumber: "ABC123")
+    #expect(withSerial.persistenceKey == "045E:028E:if=0:sn=ABC123")
+
+    let withoutSerial = makeTestDevice(locationID: 2, serialNumber: nil)
+    #expect(withoutSerial.persistenceKey == "045E:028E:if=0")
+
+    #expect(withSerial.serialNumber == "ABC123")
+    #expect(withoutSerial.serialNumber == nil)
+
+    // Boundary: empty / whitespace-only serials are treated as absent.
+    let emptySerial = makeTestDevice(locationID: 3, serialNumber: "")
+    let whitespaceSerial = makeTestDevice(locationID: 4, serialNumber: "   ")
+    #expect(emptySerial.serialNumber == nil)
+    #expect(emptySerial.persistenceKey == "045E:028E:if=0")
+    #expect(whitespaceSerial.serialNumber == nil)
+    #expect(whitespaceSerial.persistenceKey == "045E:028E:if=0")
+
+    // Surrounding whitespace is trimmed.
+    let paddedSerial = makeTestDevice(locationID: 5, serialNumber: "  ABC123 \n")
+    #expect(paddedSerial.serialNumber == "ABC123")
+    #expect(paddedSerial.persistenceKey == "045E:028E:if=0:sn=ABC123")
+  }
+
+  @Test("Round-trips multiple per-controller modes through JSON on disk")
+  func settingsRoundTrip() throws {
+    let url = FileManager.default.temporaryDirectory
+      .appendingPathComponent("macxinput-settings-\(UUID().uuidString).json")
+    defer { try? FileManager.default.removeItem(at: url) }
+
+    let settings = ControllerSettings(
+      defaultOutputMode: .keyboard,
+      outputModes: [
+        "045E:028E:if=0:sn=ABC123": .crossoverXInput,
+        "045E:028E:if=0:sn=DEF456": .keyboard,
+        "045E:028E:if=0": .crossoverXInput,
+      ]
+    )
+
+    try settings.save(to: url)
+    let loaded = try ControllerSettings.load(from: url)
+    #expect(loaded == settings)
+    #expect(loaded.outputMode(forPersistenceKey: "045E:028E:if=0:sn=ABC123") == .crossoverXInput)
+    #expect(loaded.outputMode(forPersistenceKey: "045E:028E:if=0:sn=DEF456") == .keyboard)
+  }
+
+  @Test("Decodes minimal and partial JSON using defaults")
+  func decodesLegacyOrMinimalJson() throws {
+    let empty = try JSONDecoder().decode(ControllerSettings.self, from: Data("{}".utf8))
+    #expect(empty.defaultOutputMode == .keyboard)
+    #expect(empty.outputModes.isEmpty)
+
+    let partial = try JSONDecoder().decode(
+      ControllerSettings.self,
+      from: Data(#"{"outputModes":{"045E:028E:if=0":"crossoverXInput"}}"#.utf8)
+    )
+    #expect(partial.defaultOutputMode == .keyboard)
+    #expect(partial.outputModes["045E:028E:if=0"] == .crossoverXInput)
+
+    let missingOutputModes = try JSONDecoder().decode(
+      ControllerSettings.self,
+      from: Data(#"{"defaultOutputMode":"crossoverXInput"}"#.utf8)
+    )
+    #expect(missingOutputModes.defaultOutputMode == .crossoverXInput)
+    #expect(missingOutputModes.outputModes.isEmpty)
+  }
+
+  @Test("Throws on malformed JSON")
+  func rejectsMalformedJson() {
+    #expect(throws: (any Error).self) {
+      try JSONDecoder().decode(ControllerSettings.self, from: Data("not-json".utf8))
+    }
+  }
+}
+
+@Suite("Per-Controller Output Mode Resolution Tests")
+struct OutputModeResolutionTests {
+  @Test("Prefers persisted mode, then default, then session override")
+  func resolvesPersistedDefaultAndOverride() {
+    let device = makeTestDevice(locationID: 7, serialNumber: "ABC123")
+    let id = ControllerID(device: device)
+    let key = device.persistenceKey
+
+    let persisted = ControllerSettings(
+      defaultOutputMode: .keyboard,
+      outputModes: [key: .crossoverXInput]
+    )
+    #expect(
+      XUSBControllerManager.resolveOutputMode(
+        for: device,
+        settings: persisted,
+        sessionOverrides: [:]
+      ) == .crossoverXInput
+    )
+
+    let defaultOnly = ControllerSettings(defaultOutputMode: .crossoverXInput)
+    #expect(
+      XUSBControllerManager.resolveOutputMode(
+        for: device,
+        settings: defaultOnly,
+        sessionOverrides: [:]
+      ) == .crossoverXInput
+    )
+
+    #expect(
+      XUSBControllerManager.resolveOutputMode(
+        for: device,
+        settings: persisted,
+        sessionOverrides: [id: .keyboard]
+      ) == .keyboard
+    )
+  }
+
+  @Test("Keeps independent session overrides for duplicate persistence keys")
+  func duplicatePersistenceKeysStayIndependent() {
+    let first = makeTestDevice(locationID: 1, serialNumber: "ABC123")
+    let second = makeTestDevice(locationID: 2, serialNumber: "ABC123")
+    #expect(first.persistenceKey == second.persistenceKey)
+
+    let firstID = ControllerID(device: first)
+    let secondID = ControllerID(device: second)
+    let settings = ControllerSettings(
+      defaultOutputMode: .keyboard,
+      outputModes: [first.persistenceKey: .crossoverXInput]
+    )
+    let overrides: [ControllerID: OutputMode] = [firstID: .keyboard]
+
+    #expect(
+      XUSBControllerManager.resolveOutputMode(
+        for: first,
+        settings: settings,
+        sessionOverrides: overrides
+      ) == .keyboard
+    )
+    #expect(
+      XUSBControllerManager.resolveOutputMode(
+        for: second,
+        settings: settings,
+        sessionOverrides: overrides
+      ) == .crossoverXInput
+    )
+  }
+}
+
+@Suite("Player Slot Allocation Tests")
+struct PlayerSlotAllocatorTests {
+  @Test("Allocates 0..3 only for crossover controllers and reclaims switched slots")
+  func mixedModeAllocationAndReclaim() {
+    var allocator = PlayerSlotAllocator()
+    let ids = (0..<5).map { ControllerID(locationID: UInt32($0 + 1), interfaceNumber: 0) }
+
+    for index in 0..<4 {
+      #expect(allocator.assign(ids[index], mode: .crossoverXInput) == index)
+    }
+    #expect(allocator.usedSlots == Set(0..<4))
+
+    // Boundary: a 5th crossover controller cannot be assigned.
+    #expect(allocator.assign(ids[4], mode: .crossoverXInput) == nil)
+    #expect(allocator.assignedSlot(for: ids[4]) == nil)
+
+    // Switching one controller to keyboard frees its slot.
+    #expect(allocator.assign(ids[0], mode: .keyboard) == nil)
+    #expect(allocator.assignedSlot(for: ids[0]) == nil)
+    #expect(allocator.usedSlots == Set(1..<4))
+
+    // The waiting 5th controller can now reuse the freed slot.
+    #expect(allocator.assign(ids[4], mode: .crossoverXInput) == 0)
+    #expect(allocator.usedSlots == Set(0..<4))
+  }
+
+  @Test("Keyboard controllers never consume player slots")
+  func keyboardDoesNotConsumeSlots() {
+    var allocator = PlayerSlotAllocator()
+    let keyboardID = ControllerID(locationID: 10, interfaceNumber: 0)
+    let crossoverID = ControllerID(locationID: 11, interfaceNumber: 0)
+
+    #expect(allocator.assign(keyboardID, mode: .keyboard) == nil)
+    #expect(allocator.usedSlots.isEmpty)
+    #expect(allocator.assign(crossoverID, mode: .crossoverXInput) == 0)
+    #expect(allocator.assignedSlot(for: keyboardID) == nil)
+  }
+
+  @Test("Reassigning an already allocated crossover controller is idempotent")
+  func repeatedAssignmentIsStable() {
+    var allocator = PlayerSlotAllocator()
+    let id = ControllerID(locationID: 20, interfaceNumber: 0)
+
+    #expect(allocator.assign(id, mode: .crossoverXInput) == 0)
+    #expect(allocator.assign(id, mode: .crossoverXInput) == 0)
+    #expect(allocator.usedSlots == [0])
+  }
+}
+
 @Suite("SharedMemoryBridge Seqlock & Boundary Tests")
 struct SharedMemoryBridgeTests {
   @Test("Writes and reads back XInputState across 4 independent slots")

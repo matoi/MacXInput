@@ -23,8 +23,8 @@ public struct ControllerID: Hashable, Sendable, CustomStringConvertible {
   }
 }
 
-/// Output backend mode for `XUSBControllerManager`.
-public enum OutputMode: String, Sendable, Equatable {
+/// Output backend mode for an individual controller.
+public enum OutputMode: String, Codable, Sendable, Equatable {
   case keyboard
   case crossoverXInput
 }
@@ -35,6 +35,8 @@ public struct ManagedControllerSnapshot: Equatable, Sendable {
   public let vendorName: String
   public let productName: String
   public let vidPidString: String
+  public let persistenceKey: String
+  public let outputMode: OutputMode
   public let isEnabled: Bool
   public let playerSlot: Int?
   public let errorMessage: String?
@@ -50,12 +52,18 @@ public struct ManagedControllerSnapshot: Equatable, Sendable {
 /// Multi-controller manager with IOKit hotplug discovery and per-controller low-latency pipelines.
 ///
 /// Each connected controller runs on its own `.userInteractive` USB queue and reads a lock-protected
-/// boolean gate (`OSAllocatedUnfairLock`) so toggling global or per-device output has nanosecond
-/// overhead and releases held keys immediately on disable or disconnect.
+/// boolean gate (`OSAllocatedUnfairLock`) so toggling output has nanosecond overhead and releases
+/// held keys immediately on disable or disconnect.
+///
+/// Output mode is resolved independently per controller:
+/// 1. An in-session override set through `setOutputMode(_:for:)`.
+/// 2. The persisted `ControllerSettings` entry for the device's `persistenceKey`.
+/// 3. `ControllerSettings.defaultOutputMode`.
 public final class XUSBControllerManager: @unchecked Sendable {
   private final class Slot: @unchecked Sendable {
     let id: ControllerID
     let device: XUSBDeviceInfo
+    let mode: OutputMode
     let enabledGate: OSAllocatedUnfairLock<Bool>
     let output: any XInputOutput
     let reader: XUSBReader
@@ -65,6 +73,7 @@ public final class XUSBControllerManager: @unchecked Sendable {
     init(
       id: ControllerID,
       device: XUSBDeviceInfo,
+      mode: OutputMode,
       output: any XInputOutput,
       reader: XUSBReader,
       enabledGate: OSAllocatedUnfairLock<Bool>,
@@ -73,6 +82,7 @@ public final class XUSBControllerManager: @unchecked Sendable {
     ) {
       self.id = id
       self.device = device
+      self.mode = mode
       self.output = output
       self.reader = reader
       self.enabledGate = enabledGate
@@ -83,27 +93,34 @@ public final class XUSBControllerManager: @unchecked Sendable {
 
   private struct State {
     var globalEnabled: Bool = true
-    var outputMode: OutputMode = .keyboard
     var profile: KeyboardProfile
+    var settings: ControllerSettings
     var sharedMemory: SharedMemoryBridge?
+    var playerSlots = PlayerSlotAllocator()
+    var sessionOutputModes: [ControllerID: OutputMode] = [:]
     var slots: [ControllerID: Slot] = [:]
     var disabledIDs: Set<ControllerID> = []
     var failedDevices: [ControllerID: (device: XUSBDeviceInfo, message: String)] = [:]
   }
 
   private let state: OSAllocatedUnfairLock<State>
+  private let settingsURL: URL
   private let hotplugQueue = DispatchQueue(label: "com.macxinput.hotplug", qos: .utility)
-  private let onChange: @Sendable ([ManagedControllerSnapshot], Bool, OutputMode) -> Void
+  private let onChange: @Sendable ([ManagedControllerSnapshot], Bool) -> Void
   private var notificationPort: IONotificationPortRef?
   private var matchedIterator: io_iterator_t = 0
   private var isStarted = false
 
   public init(
     profile: KeyboardProfile = .fightingDefault,
-    outputMode: OutputMode = .keyboard,
-    onChange: @escaping @Sendable ([ManagedControllerSnapshot], Bool, OutputMode) -> Void
+    settings: ControllerSettings = ControllerSettings(),
+    settingsURL: URL = ControllerSettings.defaultURL,
+    onChange: @escaping @Sendable ([ManagedControllerSnapshot], Bool) -> Void
   ) {
-    self.state = OSAllocatedUnfairLock(initialState: State(outputMode: outputMode, profile: profile))
+    self.state = OSAllocatedUnfairLock(
+      initialState: State(profile: profile, settings: settings)
+    )
+    self.settingsURL = settingsURL
     self.onChange = onChange
   }
 
@@ -115,14 +132,28 @@ public final class XUSBControllerManager: @unchecked Sendable {
     state.withLock { $0.globalEnabled }
   }
 
-  public var outputMode: OutputMode {
-    state.withLock { $0.outputMode }
+  /// Default mode used for controllers without a persisted entry or session override.
+  public var defaultOutputMode: OutputMode {
+    state.withLock { $0.settings.defaultOutputMode }
   }
 
   public func snapshots() -> [ManagedControllerSnapshot] {
     state.withLock { current in
       Self.buildSnapshots(from: current)
     }
+  }
+
+  /// Resolves the mode for a device, preferring a session override over persisted settings.
+  public static func resolveOutputMode(
+    for device: XUSBDeviceInfo,
+    settings: ControllerSettings,
+    sessionOverrides: [ControllerID: OutputMode]
+  ) -> OutputMode {
+    let id = ControllerID(device: device)
+    if let override = sessionOverrides[id] {
+      return override
+    }
+    return settings.outputMode(forPersistenceKey: device.persistenceKey)
   }
 
   /// Starts IOKit hotplug monitoring and attaches all currently connected X-Input controllers.
@@ -185,21 +216,21 @@ public final class XUSBControllerManager: @unchecked Sendable {
       let activeSlots: [Slot] = state.withLock { current in
         let list = Array(current.slots.values)
         current.slots.removeAll()
+        current.playerSlots = PlayerSlotAllocator()
         current.failedDevices.removeAll()
+        current.sharedMemory = nil
         return list
       }
 
       for slot in activeSlots {
-        slot.enabledGate.withLock { $0 = false }
-        slot.reader.stop()
-        slot.output.releaseAll()
+        detach(slot)
       }
     }
   }
 
   /// Toggles global output on or off. Releases all held keys immediately when disabled.
   public func setGlobalEnabled(_ enabled: Bool) {
-    let (slotsToRelease, snapshots, mode): ([Slot], [ManagedControllerSnapshot], OutputMode) =
+    let (slotsToRelease, snapshots): ([Slot], [ManagedControllerSnapshot]) =
       state.withLock { current in
         current.globalEnabled = enabled
         var toRelease: [Slot] = []
@@ -210,45 +241,74 @@ public final class XUSBControllerManager: @unchecked Sendable {
             toRelease.append(slot)
           }
         }
-        return (toRelease, Self.buildSnapshots(from: current), current.outputMode)
+        return (toRelease, Self.buildSnapshots(from: current))
       }
 
     for slot in slotsToRelease {
       slot.output.releaseAll()
     }
-    onChange(snapshots, enabled, mode)
+    onChange(snapshots, enabled)
   }
 
-  /// Switches output backend between Keyboard (`CGEvent`) and CrossOver XInput (shared memory).
-  public func setOutputMode(_ mode: OutputMode) {
+  /// Switches the output backend for a single controller without disturbing other controllers.
+  ///
+  /// Only the target controller's slot is stopped and re-attached. The shared memory bridge is
+  /// maintained while at least one `.crossoverXInput` controller remains attached and is released
+  /// as soon as the last one detaches.
+  public func setOutputMode(_ mode: OutputMode, for id: ControllerID) {
     hotplugQueue.async { [weak self] in
       guard let self else { return }
-      let oldSlots: [Slot] = self.state.withLock { current in
-        guard current.outputMode != mode else { return [] }
-        current.outputMode = mode
-        if mode != .crossoverXInput {
-          current.sharedMemory = nil
-        }
-        let list = Array(current.slots.values)
-        current.slots.removeAll()
-        current.failedDevices.removeAll()
-        return list
-      }
 
-      for slot in oldSlots {
-        slot.enabledGate.withLock { $0 = false }
-        slot.reader.stop()
-        slot.output.releaseAll()
-      }
+      let action:
+        (slotToDetach: Slot?, deviceToAttach: XUSBDeviceInfo?, settingsToSave: ControllerSettings?) =
+          self.state.withLock { current in
+            current.sessionOutputModes[id] = mode
 
-      self.scanAndAttach()
+            let device = current.slots[id]?.device ?? current.failedDevices[id]?.device
+            if let device {
+              current.settings.setOutputMode(mode, forPersistenceKey: device.persistenceKey)
+            }
+
+            var slotToDetach: Slot?
+            var deviceToAttach: XUSBDeviceInfo?
+            if let slot = current.slots[id] {
+              if slot.mode != mode {
+                current.slots.removeValue(forKey: id)
+                current.playerSlots.release(id)
+                current.failedDevices.removeValue(forKey: id)
+                slotToDetach = slot
+                deviceToAttach = slot.device
+              }
+            } else if let device {
+              current.failedDevices.removeValue(forKey: id)
+              deviceToAttach = device
+            }
+
+            return (
+              slotToDetach,
+              deviceToAttach,
+              device == nil ? nil : current.settings
+            )
+          }
+
+      if let slot = action.slotToDetach {
+        self.detach(slot)
+      }
+      self.releaseSharedMemoryIfUnused()
+
+      if let settings = action.settingsToSave {
+        try? settings.save(to: self.settingsURL)
+      }
+      if let device = action.deviceToAttach {
+        self.attach(device)
+      }
+      self.notifyChange()
     }
   }
 
   /// Toggles a single controller on or off without disturbing other connected controllers.
   public func setControllerEnabled(_ id: ControllerID, enabled: Bool) {
-    let (slotToRelease, snapshots, globalEnabled, mode):
-      (Slot?, [ManagedControllerSnapshot], Bool, OutputMode) =
+    let (slotToRelease, snapshots, globalEnabled): (Slot?, [ManagedControllerSnapshot], Bool) =
       state.withLock { current in
         if enabled {
           current.disabledIDs.remove(id)
@@ -266,33 +326,34 @@ public final class XUSBControllerManager: @unchecked Sendable {
           }
         }
         return (
-          releaseSlot, Self.buildSnapshots(from: current), current.globalEnabled, current.outputMode
+          releaseSlot, Self.buildSnapshots(from: current), current.globalEnabled
         )
       }
 
     slotToRelease?.output.releaseAll()
-    onChange(snapshots, globalEnabled, mode)
+    onChange(snapshots, globalEnabled)
   }
 
-  /// Replaces the active keyboard profile and re-attaches controllers with the new bindings.
+  /// Replaces the active keyboard profile and re-attaches only keyboard-mode controllers.
+  ///
+  /// Controllers currently using `.crossoverXInput` keep their USB sessions and player slots.
   public func reloadProfile(_ profile: KeyboardProfile) throws {
     // Validate compilation before tearing down active sessions.
     _ = try profile.compile()
 
     hotplugQueue.async { [weak self] in
       guard let self else { return }
-      let oldSlots: [Slot] = self.state.withLock { current in
+      let keyboardSlots: [Slot] = self.state.withLock { current in
         current.profile = profile
-        let list = Array(current.slots.values)
-        current.slots.removeAll()
-        current.failedDevices.removeAll()
-        return list
+        let targets = current.slots.values.filter { $0.mode == .keyboard }
+        for slot in targets {
+          current.slots.removeValue(forKey: slot.id)
+        }
+        return targets
       }
 
-      for slot in oldSlots {
-        slot.enabledGate.withLock { $0 = false }
-        slot.reader.stop()
-        slot.output.releaseAll()
+      for slot in keyboardSlots {
+        self.detach(slot)
       }
 
       self.scanAndAttach()
@@ -318,78 +379,120 @@ public final class XUSBControllerManager: @unchecked Sendable {
       let id = ControllerID(device: device)
       let alreadyManaged = state.withLock { $0.slots[id] != nil }
       if alreadyManaged { continue }
-
-      let (profile, mode, globalEnabled, individuallyEnabled, existingBridge, usedPlayerSlots) =
-        state.withLock { current in
-          (
-            current.profile,
-            current.outputMode,
-            current.globalEnabled,
-            !current.disabledIDs.contains(id),
-            current.sharedMemory,
-            Set(current.slots.values.compactMap(\.playerSlot))
-          )
-        }
-
-      do {
-        let output: any XInputOutput
-        let assignedPlayerSlot: Int?
-
-        switch mode {
-        case .keyboard:
-          output = try KeyboardOutput(profile: profile)
-          assignedPlayerSlot = nil
-        case .crossoverXInput:
-          let bridge: SharedMemoryBridge
-          if let existingBridge {
-            bridge = existingBridge
-          } else {
-            bridge = try SharedMemoryBridge()
-            state.withLock { $0.sharedMemory = bridge }
-          }
-          guard let nextSlot = (0..<SharedMemoryLayout.maxSlots).first(where: { !usedPlayerSlots.contains($0) }) else {
-            throw XUSBTransportError.openFailed("All 4 XInput player slots are occupied")
-          }
-          output = SharedMemoryOutput(bridge: bridge, slot: nextSlot)
-          assignedPlayerSlot = nextSlot
-        }
-
-        let effectiveEnabled = globalEnabled && individuallyEnabled
-        let gate = OSAllocatedUnfairLock(initialState: effectiveEnabled)
-
-        let reader = try XUSBReader(
-          device: device,
-          onReport: { state, timestamp in
-            guard gate.withLock({ $0 }) else { return }
-            output.handle(state, timestamp: timestamp)
-          },
-          onDisconnect: { [weak self] _ in
-            self?.handleDisconnect(id: id)
-          }
-        )
-
-        let slot = Slot(
-          id: id,
-          device: device,
-          output: output,
-          reader: reader,
-          enabledGate: gate,
-          individuallyEnabled: individuallyEnabled,
-          playerSlot: assignedPlayerSlot
-        )
-        try reader.start(pipelineDepth: 4)
-        state.withLock { current in
-          current.slots[id] = slot
-          current.failedDevices.removeValue(forKey: id)
-        }
-      } catch {
-        state.withLock { current in
-          current.failedDevices[id] = (device: device, message: "\(error)")
-        }
-      }
+      attach(device)
     }
 
     notifyChange()
+  }
+
+  private func attach(_ device: XUSBDeviceInfo) {
+    let id = ControllerID(device: device)
+    let plan:
+      (
+        profile: KeyboardProfile, mode: OutputMode, globalEnabled: Bool,
+        individuallyEnabled: Bool, existingBridge: SharedMemoryBridge?
+      ) = state.withLock { current in
+        let mode = Self.resolveOutputMode(
+          for: device,
+          settings: current.settings,
+          sessionOverrides: current.sessionOutputModes
+        )
+        return (
+          current.profile,
+          mode,
+          current.globalEnabled,
+          !current.disabledIDs.contains(id),
+          current.sharedMemory
+        )
+      }
+
+    var createdOutput: (any XInputOutput)?
+    do {
+      let output: any XInputOutput
+      let assignedPlayerSlot: Int?
+
+      switch plan.mode {
+      case .keyboard:
+        output = try KeyboardOutput(profile: plan.profile)
+        assignedPlayerSlot = nil
+      case .crossoverXInput:
+        let bridge: SharedMemoryBridge
+        if let existingBridge = plan.existingBridge {
+          bridge = existingBridge
+        } else {
+          bridge = try SharedMemoryBridge()
+        }
+
+        let playerSlot: Int? = state.withLock { current in
+          guard let slot = current.playerSlots.assign(id, mode: .crossoverXInput) else {
+            return nil
+          }
+          if current.sharedMemory == nil {
+            current.sharedMemory = bridge
+          }
+          return slot
+        }
+        guard let playerSlot else {
+          throw XUSBTransportError.openFailed("All 4 XInput player slots are occupied")
+        }
+        output = SharedMemoryOutput(bridge: bridge, slot: playerSlot)
+        assignedPlayerSlot = playerSlot
+      }
+      createdOutput = output
+
+      let effectiveEnabled = plan.globalEnabled && plan.individuallyEnabled
+      let gate = OSAllocatedUnfairLock(initialState: effectiveEnabled)
+
+      let reader = try XUSBReader(
+        device: device,
+        onReport: { state, timestamp in
+          guard gate.withLock({ $0 }) else { return }
+          output.handle(state, timestamp: timestamp)
+        },
+        onDisconnect: { [weak self] _ in
+          self?.handleDisconnect(id: id)
+        }
+      )
+
+      let slot = Slot(
+        id: id,
+        device: device,
+        mode: plan.mode,
+        output: output,
+        reader: reader,
+        enabledGate: gate,
+        individuallyEnabled: plan.individuallyEnabled,
+        playerSlot: assignedPlayerSlot
+      )
+      try reader.start(pipelineDepth: 4)
+      state.withLock { current in
+        current.slots[id] = slot
+        current.failedDevices.removeValue(forKey: id)
+      }
+    } catch {
+      createdOutput?.releaseAll()
+      state.withLock { current in
+        current.playerSlots.release(id)
+        if current.playerSlots.usedSlots.isEmpty {
+          current.sharedMemory = nil
+        }
+        current.failedDevices[id] = (device: device, message: "\(error)")
+      }
+    }
+  }
+
+  private func detach(_ slot: Slot) {
+    slot.enabledGate.withLock { $0 = false }
+    slot.reader.stop()
+    slot.output.releaseAll()
+  }
+
+  private func releaseSharedMemoryIfUnused() {
+    state.withLock { current in
+      if current.playerSlots.usedSlots.isEmpty {
+        current.sharedMemory = nil
+      }
+    }
   }
 
   private func handleDisconnect(id: ControllerID) {
@@ -397,22 +500,22 @@ public final class XUSBControllerManager: @unchecked Sendable {
       guard let self else { return }
       let removed: Slot? = self.state.withLock { current in
         current.failedDevices.removeValue(forKey: id)
+        current.playerSlots.release(id)
         return current.slots.removeValue(forKey: id)
       }
       if let removed {
-        removed.enabledGate.withLock { $0 = false }
-        removed.reader.stop()
-        removed.output.releaseAll()
+        self.detach(removed)
       }
+      self.releaseSharedMemoryIfUnused()
       self.notifyChange()
     }
   }
 
   private func notifyChange() {
-    let (snapshots, globalEnabled, mode) = state.withLock { current in
-      (Self.buildSnapshots(from: current), current.globalEnabled, current.outputMode)
+    let (snapshots, globalEnabled) = state.withLock { current in
+      (Self.buildSnapshots(from: current), current.globalEnabled)
     }
-    onChange(snapshots, globalEnabled, mode)
+    onChange(snapshots, globalEnabled)
   }
 
   private static func buildSnapshots(from current: State) -> [ManagedControllerSnapshot] {
@@ -422,18 +525,27 @@ public final class XUSBControllerManager: @unchecked Sendable {
         vendorName: slot.device.vendorName,
         productName: slot.device.productName,
         vidPidString: slot.device.vidPidString,
+        persistenceKey: slot.device.persistenceKey,
+        outputMode: slot.mode,
         isEnabled: slot.individuallyEnabled,
         playerSlot: slot.playerSlot,
         errorMessage: nil
       )
     }
     for (id, failure) in current.failedDevices where current.slots[id] == nil {
+      let mode = resolveOutputMode(
+        for: failure.device,
+        settings: current.settings,
+        sessionOverrides: current.sessionOutputModes
+      )
       list.append(
         ManagedControllerSnapshot(
           id: id,
           vendorName: failure.device.vendorName,
           productName: failure.device.productName,
           vidPidString: failure.device.vidPidString,
+          persistenceKey: failure.device.persistenceKey,
+          outputMode: mode,
           isEnabled: false,
           playerSlot: nil,
           errorMessage: failure.message
