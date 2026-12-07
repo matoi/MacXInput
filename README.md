@@ -45,10 +45,15 @@ Allows 64-bit Windows games inside CrossOver/Wine (such as *Street Fighter 6*) t
    ./Scripts/install-wine-dll.sh install Steam
    # Or specify a custom bottles directory or full bottle path:
    # ./Scripts/install-wine-dll.sh install /path/to/Bottles/EpicGames
+   # Explicitly point at Wine's own xinput1_4.dll for native controller fallback:
+   # ./Scripts/install-wine-dll.sh install Steam --crossover-xinput "/path/to/xinput1_4.dll"
+   # Inspect installed bottles for CrossOver updates/overwrites or broken fallback links:
+   # ./Scripts/install-wine-dll.sh status
+   # ./Scripts/install-wine-dll.sh status Steam
    # To revert cleanly:
    # ./Scripts/install-wine-dll.sh uninstall Steam
    ```
-   *(Using `native,builtin` keeps 32-bit Steam working with Wine's builtin 32-bit DLLs while 64-bit games use the native bridge DLL.)*
+   *(Using `native,builtin` keeps 32-bit Steam working with Wine's builtin 32-bit DLLs while 64-bit games use the native bridge DLL. The installer also links `xinput1_4_wine.dll` so macOS-paired wireless controllers handled natively by CrossOver/Wine keep working and are merged into free XInput player slots alongside MacXInput controllers. The menu bar app displays a warning if an installed bottle's bridge is overwritten or has a broken fallback link.)*
 3. In Steam, disable **Steam Input** for the target game if it intercepts controller input.
 4. In the `MacXInput.app` menu bar, open the target controller under **Controllers** and select **CrossOver XInput (Shared Memory)**.
 

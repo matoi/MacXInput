@@ -4,12 +4,24 @@
  * Reads controller state directly from the macOS host shared memory file
  * mapped at Z:\tmp\macxinput.shm using a lock-free seqlock.
  * Zero syscalls on the per-frame XInputGetState hot path.
+ *
+ * Incoming player slots are first served from MacXInput shared memory; any
+ * slot that MacXInput does not own is forwarded to Wine's own
+ * xinput1_4_wine.dll (loaded lazily from the bridge DLL directory).  This keeps
+ * native macOS controllers (paired wirelessly with CrossOver) working while
+ * MacXInput controllers are merged into the same 0..3 player range.
  */
 
+#ifdef MXIP_HOST_TEST
+#include <stddef.h>
+#include <stdint.h>
+typedef uint32_t DWORD;
+#else
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdint.h>
 #include <string.h>
+#endif
 
 #define MXIP_MAGIC     0x5049584DU /* "MXIP" */
 #define MXIP_VERSION   1U
@@ -32,7 +44,7 @@ typedef struct {
 } SharedHeader;
 
 typedef struct {
-    volatile LONG sequence;
+    volatile int32_t sequence;
     uint32_t connected;
     uint32_t packetNumber;
     uint16_t buttons;
@@ -51,6 +63,55 @@ typedef struct {
     SharedSlot   slots[MXIP_MAX_SLOTS];
 } SharedMemoryBlock;
 #pragma pack(pop)
+
+typedef struct {
+    int   useShm;
+    DWORD index;
+} MXSlotRoute;
+
+/*
+ * Pure slot-routing decision shared by every XInput entry point.
+ *
+ * - connected == NULL means MacXInput shared memory is unavailable, so the
+ *   caller's index is passed through unchanged.
+ * - A MacXInput-owned slot keeps its own index.
+ * - A foreign slot is compacted by counting earlier non-MacXInput slots.
+ *
+ * Keeping this helper free of Win32 state makes it trivial to audit and to
+ * exercise from a host-compiled unit test (MXIP_HOST_TEST).
+ */
+static MXSlotRoute resolve_slot_route(
+    DWORD dwUserIndex,
+    const uint32_t *connected,
+    DWORD slotCount
+) {
+    MXSlotRoute route;
+    route.useShm = 0;
+    route.index = dwUserIndex;
+
+    if (connected == NULL) {
+        return route;
+    }
+    if (dwUserIndex >= slotCount) {
+        return route;
+    }
+    if (connected[dwUserIndex] != 0) {
+        route.useShm = 1;
+        route.index = dwUserIndex;
+        return route;
+    }
+
+    DWORD fallbackIndex = 0;
+    for (DWORD i = 0; i < dwUserIndex; ++i) {
+        if (connected[i] == 0) {
+            ++fallbackIndex;
+        }
+    }
+    route.index = fallbackIndex;
+    return route;
+}
+
+#ifndef MXIP_HOST_TEST
 
 /* Standard Win32 XInput structures */
 typedef struct {
@@ -94,11 +155,39 @@ typedef struct {
     BYTE  HidCode;
 } MX_XINPUT_KEYSTROKE;
 
+typedef DWORD (WINAPI *MX_PFN_XInputGetState)(DWORD, MX_XINPUT_STATE *);
+typedef DWORD (WINAPI *MX_PFN_XInputGetStateEx)(DWORD, MX_XINPUT_STATE *);
+typedef DWORD (WINAPI *MX_PFN_XInputSetState)(DWORD, MX_XINPUT_VIBRATION *);
+typedef DWORD (WINAPI *MX_PFN_XInputGetCapabilities)(DWORD, DWORD, MX_XINPUT_CAPABILITIES *);
+typedef void (WINAPI *MX_PFN_XInputEnable)(BOOL);
+typedef DWORD (WINAPI *MX_PFN_XInputGetBatteryInformation)(DWORD, BYTE, MX_XINPUT_BATTERY_INFORMATION *);
+typedef DWORD (WINAPI *MX_PFN_XInputGetKeystroke)(DWORD, DWORD, MX_XINPUT_KEYSTROKE *);
+typedef DWORD (WINAPI *MX_PFN_XInputGetAudioDeviceIds)(DWORD, LPWSTR, UINT *, LPWSTR, UINT *);
+typedef DWORD (WINAPI *MX_PFN_XInputGetDSoundAudioDeviceGuids)(DWORD, GUID *, GUID *);
+
+typedef struct {
+    MX_PFN_XInputGetState                  getState;
+    MX_PFN_XInputGetStateEx                getStateEx;
+    MX_PFN_XInputSetState                  setState;
+    MX_PFN_XInputGetCapabilities           getCapabilities;
+    MX_PFN_XInputEnable                    enable;
+    MX_PFN_XInputGetBatteryInformation     getBatteryInformation;
+    MX_PFN_XInputGetKeystroke              getKeystroke;
+    MX_PFN_XInputGetAudioDeviceIds         getAudioDeviceIds;
+    MX_PFN_XInputGetDSoundAudioDeviceGuids getDSoundAudioDeviceGuids;
+} MXFallbackApi;
+
+static HINSTANCE          g_hInstance = NULL;
 static HANDLE             g_file = INVALID_HANDLE_VALUE;
 static HANDLE             g_mapping = NULL;
 static SharedMemoryBlock *g_shm = NULL;
 static CRITICAL_SECTION   g_initLock;
 static BOOL               g_lockInitialized = FALSE;
+static BOOL               g_mapAttempted = FALSE;
+static ULONGLONG          g_lastMapAttempt = 0;
+static HMODULE            g_fallbackModule = NULL;
+static MXFallbackApi      g_fallback;
+static volatile LONG      g_fallbackAttempted = 0;
 
 static void ensure_mapped(void) {
     if (g_shm != NULL) {
@@ -110,6 +199,14 @@ static void ensure_mapped(void) {
 
     EnterCriticalSection(&g_initLock);
     if (g_shm == NULL) {
+        ULONGLONG now = GetTickCount64();
+        if (g_mapAttempted && (now - g_lastMapAttempt) < 500ULL) {
+            LeaveCriticalSection(&g_initLock);
+            return;
+        }
+        g_mapAttempted = TRUE;
+        g_lastMapAttempt = now;
+
         HANDLE f = CreateFileA(
             MXIP_SHM_PATH,
             GENERIC_READ,
@@ -147,20 +244,102 @@ static void ensure_mapped(void) {
     LeaveCriticalSection(&g_initLock);
 }
 
-static DWORD read_slot(DWORD dwUserIndex, MX_XINPUT_STATE *pState, BOOL includeGuide) {
+/* Must never be called from DllMain (loader lock). */
+static HMODULE load_fallback_module(void) {
+    WCHAR path[MAX_PATH];
+    DWORD length = GetModuleFileNameW(g_hInstance, path, MAX_PATH);
+    if (length > 0 && length < MAX_PATH) {
+        int lastSeparator = -1;
+        for (DWORD i = 0; i < length; ++i) {
+            if (path[i] == L'\\' || path[i] == L'/') {
+                lastSeparator = (int)i;
+            }
+        }
+        if (lastSeparator >= 0) {
+            static const WCHAR fallbackName[] = L"xinput1_4_wine.dll";
+            DWORD nameLength = (DWORD)(sizeof(fallbackName) / sizeof(fallbackName[0])) - 1U;
+            DWORD baseLength = (DWORD)lastSeparator + 1U;
+            if (baseLength + nameLength + 1U <= MAX_PATH) {
+                for (DWORD i = 0; i <= nameLength; ++i) {
+                    path[baseLength + i] = fallbackName[i];
+                }
+                HMODULE module = LoadLibraryW(path);
+                if (module != NULL) {
+                    return module;
+                }
+            }
+        }
+    }
+    return LoadLibraryW(L"xinput1_4_wine.dll");
+}
+
+static void ensure_fallback_loaded(void) {
+    if (__atomic_load_n(&g_fallbackAttempted, __ATOMIC_ACQUIRE) != 0 || !g_lockInitialized) {
+        return;
+    }
+
+    EnterCriticalSection(&g_initLock);
+    if (__atomic_load_n(&g_fallbackAttempted, __ATOMIC_RELAXED) == 0) {
+        g_fallbackModule = load_fallback_module();
+        if (g_fallbackModule != NULL) {
+            g_fallback.getState =
+                (MX_PFN_XInputGetState)(void *)GetProcAddress(g_fallbackModule, "XInputGetState");
+            g_fallback.getStateEx =
+                (MX_PFN_XInputGetStateEx)(void *)GetProcAddress(g_fallbackModule, "XInputGetStateEx");
+            if (g_fallback.getStateEx == NULL) {
+                g_fallback.getStateEx =
+                    (MX_PFN_XInputGetStateEx)(void *)GetProcAddress(g_fallbackModule, (LPCSTR)100);
+            }
+            g_fallback.setState =
+                (MX_PFN_XInputSetState)(void *)GetProcAddress(g_fallbackModule, "XInputSetState");
+            g_fallback.getCapabilities =
+                (MX_PFN_XInputGetCapabilities)(void *)GetProcAddress(g_fallbackModule, "XInputGetCapabilities");
+            g_fallback.enable =
+                (MX_PFN_XInputEnable)(void *)GetProcAddress(g_fallbackModule, "XInputEnable");
+            g_fallback.getBatteryInformation =
+                (MX_PFN_XInputGetBatteryInformation)(void *)GetProcAddress(
+                    g_fallbackModule, "XInputGetBatteryInformation"
+                );
+            g_fallback.getKeystroke =
+                (MX_PFN_XInputGetKeystroke)(void *)GetProcAddress(g_fallbackModule, "XInputGetKeystroke");
+            g_fallback.getAudioDeviceIds =
+                (MX_PFN_XInputGetAudioDeviceIds)(void *)GetProcAddress(
+                    g_fallbackModule, "XInputGetAudioDeviceIds"
+                );
+            g_fallback.getDSoundAudioDeviceGuids =
+                (MX_PFN_XInputGetDSoundAudioDeviceGuids)(void *)GetProcAddress(
+                    g_fallbackModule, "XInputGetDSoundAudioDeviceGuids"
+                );
+        }
+        __atomic_store_n(&g_fallbackAttempted, 1, __ATOMIC_RELEASE);
+    }
+    LeaveCriticalSection(&g_initLock);
+}
+
+static MXSlotRoute resolve_slot(DWORD dwUserIndex) {
+    if (g_shm == NULL) {
+        return resolve_slot_route(dwUserIndex, NULL, 0);
+    }
+
+    uint32_t connected[MXIP_MAX_SLOTS];
+    for (DWORD i = 0; i < MXIP_MAX_SLOTS; ++i) {
+        connected[i] = g_shm->slots[i].connected;
+    }
+    return resolve_slot_route(dwUserIndex, connected, MXIP_MAX_SLOTS);
+}
+
+static DWORD read_shm_slot(DWORD slotIndex, MX_XINPUT_STATE *pState, BOOL includeGuide) {
     if (pState == NULL) {
         return ERROR_BAD_ARGUMENTS;
     }
-    if (dwUserIndex >= MXIP_MAX_SLOTS) {
+    if (slotIndex >= MXIP_MAX_SLOTS) {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
-
-    ensure_mapped();
     if (g_shm == NULL) {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
 
-    SharedSlot *slot = &g_shm->slots[dwUserIndex];
+    SharedSlot *slot = &g_shm->slots[slotIndex];
     for (int attempt = 0; attempt < 8; ++attempt) {
         uint32_t seq1 = __atomic_load_n((volatile uint32_t *)&slot->sequence, __ATOMIC_ACQUIRE);
         if ((seq1 & 1U) != 0) {
@@ -199,36 +378,84 @@ static DWORD read_slot(DWORD dwUserIndex, MX_XINPUT_STATE *pState, BOOL includeG
 }
 
 DWORD WINAPI XInputGetState(DWORD dwUserIndex, MX_XINPUT_STATE *pState) {
-    return read_slot(dwUserIndex, pState, FALSE);
+    if (dwUserIndex >= MXIP_MAX_SLOTS) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    if (pState == NULL) {
+        return ERROR_BAD_ARGUMENTS;
+    }
+
+    ensure_mapped();
+    MXSlotRoute route = resolve_slot(dwUserIndex);
+    if (route.useShm) {
+        return read_shm_slot(route.index, pState, FALSE);
+    }
+
+    ensure_fallback_loaded();
+    if (g_fallback.getState != NULL) {
+        return g_fallback.getState(route.index, pState);
+    }
+    return ERROR_DEVICE_NOT_CONNECTED;
 }
 
 /* Undocumented ordinal 100: includes Guide (HOME) button bit 0x0400 */
 DWORD WINAPI XInputGetStateEx(DWORD dwUserIndex, MX_XINPUT_STATE *pState) {
-    return read_slot(dwUserIndex, pState, TRUE);
+    if (dwUserIndex >= MXIP_MAX_SLOTS) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    if (pState == NULL) {
+        return ERROR_BAD_ARGUMENTS;
+    }
+
+    ensure_mapped();
+    MXSlotRoute route = resolve_slot(dwUserIndex);
+    if (route.useShm) {
+        return read_shm_slot(route.index, pState, TRUE);
+    }
+
+    ensure_fallback_loaded();
+    if (g_fallback.getStateEx != NULL) {
+        return g_fallback.getStateEx(route.index, pState);
+    }
+    if (g_fallback.getState != NULL) {
+        return g_fallback.getState(route.index, pState);
+    }
+    return ERROR_DEVICE_NOT_CONNECTED;
 }
 
 DWORD WINAPI XInputSetState(DWORD dwUserIndex, MX_XINPUT_VIBRATION *pVibration) {
-    (void)pVibration;
     if (dwUserIndex >= MXIP_MAX_SLOTS) {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
+
     ensure_mapped();
-    if (g_shm == NULL || !g_shm->slots[dwUserIndex].connected) {
-        return ERROR_DEVICE_NOT_CONNECTED;
+    MXSlotRoute route = resolve_slot(dwUserIndex);
+    if (route.useShm) {
+        return ERROR_SUCCESS;
     }
-    return ERROR_SUCCESS;
+
+    ensure_fallback_loaded();
+    if (g_fallback.setState != NULL) {
+        return g_fallback.setState(route.index, pVibration);
+    }
+    return ERROR_DEVICE_NOT_CONNECTED;
 }
 
 DWORD WINAPI XInputGetCapabilities(DWORD dwUserIndex, DWORD dwFlags, MX_XINPUT_CAPABILITIES *pCapabilities) {
-    (void)dwFlags;
-    if (pCapabilities == NULL) {
-        return ERROR_BAD_ARGUMENTS;
-    }
     if (dwUserIndex >= MXIP_MAX_SLOTS) {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
+    if (pCapabilities == NULL) {
+        return ERROR_BAD_ARGUMENTS;
+    }
+
     ensure_mapped();
-    if (g_shm == NULL || !g_shm->slots[dwUserIndex].connected) {
+    MXSlotRoute route = resolve_slot(dwUserIndex);
+    if (!route.useShm) {
+        ensure_fallback_loaded();
+        if (g_fallback.getCapabilities != NULL) {
+            return g_fallback.getCapabilities(route.index, dwFlags, pCapabilities);
+        }
         return ERROR_DEVICE_NOT_CONNECTED;
     }
 
@@ -247,7 +474,10 @@ DWORD WINAPI XInputGetCapabilities(DWORD dwUserIndex, DWORD dwFlags, MX_XINPUT_C
 }
 
 void WINAPI XInputEnable(BOOL enable) {
-    (void)enable;
+    ensure_fallback_loaded();
+    if (g_fallback.enable != NULL) {
+        g_fallback.enable(enable);
+    }
 }
 
 DWORD WINAPI XInputGetBatteryInformation(
@@ -255,30 +485,43 @@ DWORD WINAPI XInputGetBatteryInformation(
     BYTE devType,
     MX_XINPUT_BATTERY_INFORMATION *pBatteryInformation
 ) {
-    (void)devType;
-    if (pBatteryInformation == NULL) {
-        return ERROR_BAD_ARGUMENTS;
-    }
     if (dwUserIndex >= MXIP_MAX_SLOTS) {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
+    if (pBatteryInformation == NULL) {
+        return ERROR_BAD_ARGUMENTS;
+    }
+
     ensure_mapped();
-    if (g_shm == NULL || !g_shm->slots[dwUserIndex].connected) {
+    MXSlotRoute route = resolve_slot(dwUserIndex);
+    if (!route.useShm) {
+        ensure_fallback_loaded();
+        if (g_fallback.getBatteryInformation != NULL) {
+            return g_fallback.getBatteryInformation(route.index, devType, pBatteryInformation);
+        }
         return ERROR_DEVICE_NOT_CONNECTED;
     }
+
     pBatteryInformation->BatteryType = 0x01;  /* BATTERY_TYPE_WIRED */
     pBatteryInformation->BatteryLevel = 0x03; /* BATTERY_LEVEL_FULL */
     return ERROR_SUCCESS;
 }
 
 DWORD WINAPI XInputGetKeystroke(DWORD dwUserIndex, DWORD dwReserved, MX_XINPUT_KEYSTROKE *pKeystroke) {
-    (void)dwReserved;
-    (void)pKeystroke;
     if (dwUserIndex >= MXIP_MAX_SLOTS) {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
+    if (pKeystroke == NULL) {
+        return ERROR_BAD_ARGUMENTS;
+    }
+
     ensure_mapped();
-    if (g_shm == NULL || !g_shm->slots[dwUserIndex].connected) {
+    MXSlotRoute route = resolve_slot(dwUserIndex);
+    if (!route.useShm) {
+        ensure_fallback_loaded();
+        if (g_fallback.getKeystroke != NULL) {
+            return g_fallback.getKeystroke(route.index, dwReserved, pKeystroke);
+        }
         return ERROR_DEVICE_NOT_CONNECTED;
     }
     return ERROR_EMPTY;
@@ -291,15 +534,22 @@ DWORD WINAPI XInputGetAudioDeviceIds(
     LPWSTR pCaptureDeviceId,
     UINT *pCaptureCount
 ) {
-    (void)pRenderDeviceId;
-    (void)pCaptureDeviceId;
     if (dwUserIndex >= MXIP_MAX_SLOTS) {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
+
     ensure_mapped();
-    if (g_shm == NULL || !g_shm->slots[dwUserIndex].connected) {
+    MXSlotRoute route = resolve_slot(dwUserIndex);
+    if (!route.useShm) {
+        ensure_fallback_loaded();
+        if (g_fallback.getAudioDeviceIds != NULL) {
+            return g_fallback.getAudioDeviceIds(
+                route.index, pRenderDeviceId, pRenderCount, pCaptureDeviceId, pCaptureCount
+            );
+        }
         return ERROR_DEVICE_NOT_CONNECTED;
     }
+
     if (pRenderCount) *pRenderCount = 0;
     if (pCaptureCount) *pCaptureCount = 0;
     return ERROR_SUCCESS;
@@ -313,23 +563,36 @@ DWORD WINAPI XInputGetDSoundAudioDeviceGuids(
     if (dwUserIndex >= MXIP_MAX_SLOTS) {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
+
     ensure_mapped();
-    if (g_shm == NULL || !g_shm->slots[dwUserIndex].connected) {
+    MXSlotRoute route = resolve_slot(dwUserIndex);
+    if (!route.useShm) {
+        ensure_fallback_loaded();
+        if (g_fallback.getDSoundAudioDeviceGuids != NULL) {
+            return g_fallback.getDSoundAudioDeviceGuids(
+                route.index, pDSoundRenderGuid, pDSoundCaptureGuid
+            );
+        }
         return ERROR_DEVICE_NOT_CONNECTED;
     }
+
     if (pDSoundRenderGuid) memset(pDSoundRenderGuid, 0, sizeof(GUID));
     if (pDSoundCaptureGuid) memset(pDSoundCaptureGuid, 0, sizeof(GUID));
     return ERROR_SUCCESS;
 }
 
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
-    (void)hinstDLL;
     (void)lpvReserved;
     if (fdwReason == DLL_PROCESS_ATTACH) {
+        g_hInstance = hinstDLL;
         DisableThreadLibraryCalls(hinstDLL);
         InitializeCriticalSection(&g_initLock);
         g_lockInitialized = TRUE;
     } else if (fdwReason == DLL_PROCESS_DETACH) {
+        /* Do not call FreeLibrary here: DllMain runs under the loader lock. */
+        g_fallbackModule = NULL;
+        memset(&g_fallback, 0, sizeof(g_fallback));
+        __atomic_store_n(&g_fallbackAttempted, 0, __ATOMIC_RELEASE);
         if (g_shm != NULL) {
             UnmapViewOfFile(g_shm);
             g_shm = NULL;
@@ -349,3 +612,5 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     }
     return TRUE;
 }
+
+#endif /* MXIP_HOST_TEST */

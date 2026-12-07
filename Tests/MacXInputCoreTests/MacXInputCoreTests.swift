@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Testing
 @testable import MacXInputCore
@@ -424,5 +425,262 @@ struct SharedMemoryBridgeTests {
     bridge.write(slot: 4, state: .neutral)
     #expect(bridge.read(slot: -1) == nil)
     #expect(bridge.read(slot: 4) == nil)
+  }
+}
+
+@Suite("BottleHealthChecker Tests")
+struct BottleHealthCheckerTests {
+  private var fm: FileManager { .default }
+
+  private func createBottle() throws -> URL {
+    let bottle = fm.temporaryDirectory
+      .appendingPathComponent("MacXInputBottleTests-\(UUID().uuidString)", isDirectory: true)
+    try prepareBottle(at: bottle)
+    return bottle
+  }
+
+  private func prepareBottle(at bottle: URL) throws {
+    try fm.createDirectory(
+      at: bottle.appendingPathComponent("drive_c/windows/system32", isDirectory: true),
+      withIntermediateDirectories: true
+    )
+  }
+
+  private func system32(_ bottle: URL) -> URL {
+    bottle.appendingPathComponent("drive_c/windows/system32", isDirectory: true)
+  }
+
+  @discardableResult
+  private func installLayout(at bottle: URL, mode: String) throws -> String {
+    let bridgeContents = "BRIDGE"
+    let bridgeSHA = Self.sha256(bridgeContents)
+    for name in BottleHealthChecker.bridgeDLLNames {
+      try bridgeContents.write(
+        to: system32(bottle).appendingPathComponent(name),
+        atomically: true,
+        encoding: .utf8
+      )
+    }
+
+    let fallbackContents = "WINE_FALLBACK"
+    let fallbackURL = system32(bottle).appendingPathComponent(BottleHealthChecker.fallbackDLLName)
+    var fallbackTarget: String?
+    var fallbackSHA: String?
+
+    switch mode {
+    case "symlink":
+      let source = bottle.appendingPathComponent("wine-xinput1_4.dll")
+      try fallbackContents.write(to: source, atomically: true, encoding: .utf8)
+      try fm.createSymbolicLink(atPath: fallbackURL.path, withDestinationPath: source.path)
+      fallbackTarget = source.path
+      fallbackSHA = Self.sha256(fallbackContents)
+    case "copy":
+      try fallbackContents.write(to: fallbackURL, atomically: true, encoding: .utf8)
+      fallbackSHA = Self.sha256(fallbackContents)
+    default:
+      break
+    }
+
+    try writeManifest(
+      at: bottle,
+      bridgeSHA: bridgeSHA,
+      mode: mode,
+      target: fallbackTarget,
+      fallbackSHA: fallbackSHA
+    )
+    try writeUserReg(at: bottle, overrides: BottleHealthChecker.dllOverrideNames)
+    return bridgeSHA
+  }
+
+  private func writeManifest(
+    at bottle: URL,
+    bridgeSHA: String,
+    mode: String,
+    target: String?,
+    fallbackSHA: String?
+  ) throws {
+    let targetValue: Any = target.map { $0 as Any } ?? NSNull()
+    let fallbackSHAValue: Any = fallbackSHA.map { $0 as Any } ?? NSNull()
+    let object: [String: Any] = [
+      "version": 1,
+      "bridgeDllSha256": bridgeSHA,
+      "fallbackMode": mode,
+      "fallbackTarget": targetValue,
+      "fallbackSha256": fallbackSHAValue,
+    ]
+    let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+    try data.write(to: bottle.appendingPathComponent(BottleHealthChecker.manifestName))
+  }
+
+  private func writeUserReg(at bottle: URL, overrides: [String]) throws {
+    var lines = [
+      "WINE REGISTRY Version 2",
+      "",
+      #"[Software\\Wine\\DllOverrides] 1700000000"#,
+    ]
+    lines.append(contentsOf: overrides.map { "\"\($0)\"=\"native,builtin\"" })
+    try (lines.joined(separator: "\n") + "\n").write(
+      to: bottle.appendingPathComponent("user.reg"),
+      atomically: true,
+      encoding: .utf8
+    )
+  }
+
+  private static func sha256(_ string: String) -> String {
+    SHA256.hash(data: Data(string.utf8))
+      .map { String(format: "%02x", $0) }
+      .joined()
+  }
+
+  @Test("Healthy symlink-mode bottle reports healthy")
+  func healthySymlinkMode() throws {
+    let bottle = try createBottle()
+    defer { try? fm.removeItem(at: bottle) }
+    try installLayout(at: bottle, mode: "symlink")
+
+    let report = BottleHealthChecker.inspectBottle(at: bottle)
+    #expect(report.status == .healthy)
+    #expect(report.isInstalled)
+    #expect(report.isHealthy)
+    #expect(report.issues.isEmpty)
+  }
+
+  @Test("Healthy copy-mode bottle reports healthy")
+  func healthyCopyMode() throws {
+    let bottle = try createBottle()
+    defer { try? fm.removeItem(at: bottle) }
+    try installLayout(at: bottle, mode: "copy")
+
+    let report = BottleHealthChecker.inspectBottle(at: bottle)
+    #expect(report.status == .healthy)
+  }
+
+  @Test("None fallback mode does not require a fallback DLL")
+  func noneFallbackMode() throws {
+    let bottle = try createBottle()
+    defer { try? fm.removeItem(at: bottle) }
+    try installLayout(at: bottle, mode: "none")
+
+    let report = BottleHealthChecker.inspectBottle(at: bottle)
+    #expect(report.status == .healthy)
+    #expect(!fm.fileExists(
+      atPath: system32(bottle).appendingPathComponent(BottleHealthChecker.fallbackDLLName).path
+    ))
+  }
+
+  @Test("Bottle without metadata reports notInstalled")
+  func notInstalled() throws {
+    let bottle = try createBottle()
+    defer { try? fm.removeItem(at: bottle) }
+
+    let report = BottleHealthChecker.inspectBottle(at: bottle)
+    #expect(report.status == .notInstalled)
+    #expect(!report.isInstalled)
+    #expect(!report.isHealthy)
+    #expect(report.issues.isEmpty)
+  }
+
+  @Test("Modified bridge DLL is detected")
+  func modifiedBridgeDLL() throws {
+    let bottle = try createBottle()
+    defer { try? fm.removeItem(at: bottle) }
+    try installLayout(at: bottle, mode: "symlink")
+
+    try "TAMPERED".write(
+      to: system32(bottle).appendingPathComponent("xinput1_4.dll"),
+      atomically: true,
+      encoding: .utf8
+    )
+
+    let report = BottleHealthChecker.inspectBottle(at: bottle)
+    #expect(report.issues.contains(.modifiedBridgeDLL("xinput1_4.dll")))
+  }
+
+  @Test("Missing bridge DLL is detected")
+  func missingBridgeDLL() throws {
+    let bottle = try createBottle()
+    defer { try? fm.removeItem(at: bottle) }
+    try installLayout(at: bottle, mode: "symlink")
+
+    try fm.removeItem(at: system32(bottle).appendingPathComponent("xinput1_3.dll"))
+
+    let report = BottleHealthChecker.inspectBottle(at: bottle)
+    #expect(report.issues.contains(.missingBridgeDLL("xinput1_3.dll")))
+  }
+
+  @Test("Broken fallback symlink is detected")
+  func brokenFallbackSymlink() throws {
+    let bottle = try createBottle()
+    defer { try? fm.removeItem(at: bottle) }
+    try installLayout(at: bottle, mode: "symlink")
+
+    try fm.removeItem(at: bottle.appendingPathComponent("wine-xinput1_4.dll"))
+
+    let report = BottleHealthChecker.inspectBottle(at: bottle)
+    #expect(report.issues.contains(.brokenFallbackSymlink(BottleHealthChecker.fallbackDLLName)))
+  }
+
+  @Test("Missing fallback DLL is detected")
+  func missingFallbackDLL() throws {
+    let bottle = try createBottle()
+    defer { try? fm.removeItem(at: bottle) }
+    try installLayout(at: bottle, mode: "symlink")
+
+    try fm.removeItem(
+      at: system32(bottle).appendingPathComponent(BottleHealthChecker.fallbackDLLName)
+    )
+
+    let report = BottleHealthChecker.inspectBottle(at: bottle)
+    #expect(report.issues.contains(.missingFallbackDLL(BottleHealthChecker.fallbackDLLName)))
+  }
+
+  @Test("Missing user.reg DllOverride is detected")
+  func missingDllOverride() throws {
+    let bottle = try createBottle()
+    defer { try? fm.removeItem(at: bottle) }
+    try installLayout(at: bottle, mode: "symlink")
+    try writeUserReg(at: bottle, overrides: ["xinput1_4", "xinput1_3"])
+
+    let report = BottleHealthChecker.inspectBottle(at: bottle)
+    #expect(report.issues.contains(.missingDllOverride("xinput9_1_0")))
+    #expect(!report.issues.contains(.missingDllOverride("xinput1_4")))
+  }
+
+  @Test("Invalid metadata JSON is reported as an issue")
+  func invalidMetadataJSON() throws {
+    let bottle = try createBottle()
+    defer { try? fm.removeItem(at: bottle) }
+    try "{ not valid json".write(
+      to: bottle.appendingPathComponent(BottleHealthChecker.manifestName),
+      atomically: true,
+      encoding: .utf8
+    )
+
+    let report = BottleHealthChecker.inspectBottle(at: bottle)
+    #expect(report.isInstalled)
+    #expect(!report.isHealthy)
+    #expect(report.issues.contains { issue in
+      if case .invalidMetadata = issue { return true }
+      return false
+    })
+  }
+
+  @Test("inspectAllInstalledBottles reports only bottles with metadata")
+  func inspectAllInstalledBottles() throws {
+    let root = fm.temporaryDirectory
+      .appendingPathComponent("MacXInputBottleRoot-\(UUID().uuidString)", isDirectory: true)
+    defer { try? fm.removeItem(at: root) }
+
+    let installed = root.appendingPathComponent("Installed", isDirectory: true)
+    try prepareBottle(at: installed)
+    try installLayout(at: installed, mode: "copy")
+
+    let notInstalled = root.appendingPathComponent("NotInstalled", isDirectory: true)
+    try prepareBottle(at: notInstalled)
+
+    let reports = BottleHealthChecker.inspectAllInstalledBottles(in: root)
+    #expect(reports.count == 1)
+    #expect(reports.first?.bottleName == "Installed")
+    #expect(reports.first?.status == .healthy)
   }
 }

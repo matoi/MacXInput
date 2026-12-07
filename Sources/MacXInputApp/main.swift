@@ -10,6 +10,9 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
   private var manager: XUSBControllerManager!
   private var latestSnapshots: [ManagedControllerSnapshot] = []
   private var globalEnabled: Bool = true
+  private var bottleHealthReports: [BottleHealthReport] = []
+  private var lastBottleHealthCheck: Date?
+  private let bottleHealthCheckInterval: TimeInterval = 10
   private var configURL: URL {
     FileManager.default.homeDirectoryForCurrentUser
       .appendingPathComponent(".config/macxinput/keymap.json")
@@ -37,6 +40,8 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
       }
     }
     manager.start()
+    refreshBottleHealth(force: true)
+    updateStatusIcon()
   }
 
   func applicationWillTerminate(_ notification: Notification) {
@@ -44,6 +49,8 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
   }
 
   func menuNeedsUpdate(_ menu: NSMenu) {
+    refreshBottleHealth()
+    updateStatusIcon()
     menu.removeAllItems()
 
     let activeCount = latestSnapshots.filter { $0.errorMessage == nil && $0.isEnabled }.count
@@ -60,6 +67,21 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     let headerItem = NSMenuItem(title: statusText, action: nil, keyEquivalent: "")
     headerItem.isEnabled = false
     menu.addItem(headerItem)
+
+    let problematicBottles = bottleHealthReports.filter { $0.isInstalled && !$0.isHealthy }
+    if !problematicBottles.isEmpty {
+      for report in problematicBottles {
+        let warningItem = NSMenuItem(
+          title: "⚠ CrossOver Bridge Issue: \(report.bottleName) — \(report.summary)",
+          action: nil,
+          keyEquivalent: ""
+        )
+        warningItem.isEnabled = false
+        warningItem.toolTip = report.bottlePath
+        menu.addItem(warningItem)
+      }
+      menu.addItem(.separator())
+    }
 
     let globalToggle = NSMenuItem(
       title: "Enable Output",
@@ -199,12 +221,30 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
   private func updateStatusIcon() {
     guard let button = statusItem?.button else { return }
+    let hasBottleIssues = bottleHealthReports.contains { $0.isInstalled && !$0.isHealthy }
     let hasActive = globalEnabled && latestSnapshots.contains { $0.errorMessage == nil && $0.isEnabled }
-    let symbolName = hasActive ? "gamecontroller.fill" : "gamecontroller"
+    let symbolName: String
+    if hasBottleIssues {
+      symbolName = "exclamationmark.triangle.fill"
+    } else {
+      symbolName = hasActive ? "gamecontroller.fill" : "gamecontroller"
+    }
     let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "MacXInput")
     image?.isTemplate = true
     button.image = image
     button.appearsDisabled = !globalEnabled
+  }
+
+  private func refreshBottleHealth(force: Bool = false) {
+    let now = Date()
+    if !force, let lastBottleHealthCheck,
+       now.timeIntervalSince(lastBottleHealthCheck) < bottleHealthCheckInterval {
+      return
+    }
+    lastBottleHealthCheck = now
+    bottleHealthReports = BottleHealthChecker.inspectAllInstalledBottles(
+      in: BottleHealthChecker.defaultBottlesDirectory()
+    )
   }
 
   @objc private func toggleGlobalEnabled() {

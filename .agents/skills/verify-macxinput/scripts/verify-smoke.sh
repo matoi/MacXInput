@@ -22,7 +22,7 @@ record "Evidence:  ${EVIDENCE_DIR}"
 
 # 1. Swift unit & integration tests (Core + SharedMemoryBridge)
 record ""
-record "[1/4] swift test --disable-sandbox"
+record "[1/5] swift test --disable-sandbox"
 SWIFT_TEST_EXTRA_ARGS=()
 DEV_DIR="$(xcode-select -p 2>/dev/null || true)"
 if [[ -n "${DEV_DIR}" && -d "${DEV_DIR}/usr/lib/swift/host/plugins/testing" ]]; then
@@ -36,7 +36,7 @@ record "  PASS: swift test (log: swift-test.log)"
 
 # 2. CLI real binary checks
 record ""
-record "[2/4] CLI binary checks (.build/debug/macxinput)"
+record "[2/5] CLI binary checks (.build/debug/macxinput)"
 CLI_BIN="${ROOT_DIR}/.build/debug/macxinput"
 if [[ ! -x "${CLI_BIN}" ]]; then
   (cd "${ROOT_DIR}" && swift build --disable-sandbox --product macxinput) >> "${EVIDENCE_DIR}/cli.log" 2>&1
@@ -89,7 +89,7 @@ record "  PASS: CLI --help, list, dump-default-config JSON, unknown-cmd exit=2 (
 
 # 3. Windows XInput bridge DLL build & PE export table verification
 record ""
-record "[3/4] Windows XInput DLL build & PE export check"
+record "[3/5] Windows XInput DLL build & PE export check"
 "${ROOT_DIR}/Scripts/build-wine-dll.sh" > "${EVIDENCE_DIR}/wine-dll.log" 2>&1
 
 for dll in xinput1_4.dll xinput1_3.dll xinput9_1_0.dll; do
@@ -122,11 +122,72 @@ assert "+base[ 100]" in text or "100" in text.split("XInputGetStateEx")[0].split
 PYEOF
 record "  PASS: 3 DLLs built and 9 XInput exports verified (log: wine-dll.log, dll-exports.txt)"
 
-# 4. Isolated CrossOver bottle install/uninstall E2E
+# 4. Host-compiled C unit test for pure slot-merging logic
 record ""
-record "[4/4] Isolated CrossOver bottle install-wine-dll.sh E2E"
+record "[4/5] Host C unit test for slot merge routing"
+SLOT_TEST_DIR="$(mktemp -d /tmp/macxinput-slot-test.XXXXXX)"
+trap 'rm -rf "${TMP_BOTTLES:-}" "${SLOT_TEST_DIR}"' EXIT
+cat > "${SLOT_TEST_DIR}/slot_route_test.c" << EOF
+#define MXIP_HOST_TEST
+#include "${ROOT_DIR}/WindowsBridge/xinput_bridge.c"
+
+#include <assert.h>
+#include <stdio.h>
+
+static void expect_route(
+    DWORD index,
+    const uint32_t *connected,
+    DWORD slot_count,
+    int use_shm,
+    DWORD expected
+) {
+    MXSlotRoute route = resolve_slot_route(index, connected, slot_count);
+    assert(route.useShm == use_shm);
+    assert(route.index == expected);
+}
+
+int main(void) {
+    uint32_t none[MXIP_MAX_SLOTS] = {0, 0, 0, 0};
+    uint32_t slot0[MXIP_MAX_SLOTS] = {1, 0, 0, 0};
+    uint32_t sparse[MXIP_MAX_SLOTS] = {1, 0, 1, 0};
+    uint32_t all[MXIP_MAX_SLOTS] = {1, 1, 1, 1};
+    DWORD i;
+
+    for (i = 0; i < MXIP_MAX_SLOTS; ++i) {
+        expect_route(i, NULL, 0, 0, i); /* SHM missing -> passthrough */
+        expect_route(i, none, MXIP_MAX_SLOTS, 0, i);
+    }
+
+    expect_route(0, slot0, MXIP_MAX_SLOTS, 1, 0);
+    expect_route(1, slot0, MXIP_MAX_SLOTS, 0, 0);
+    expect_route(2, slot0, MXIP_MAX_SLOTS, 0, 1);
+    expect_route(3, slot0, MXIP_MAX_SLOTS, 0, 2);
+
+    expect_route(0, sparse, MXIP_MAX_SLOTS, 1, 0);
+    expect_route(1, sparse, MXIP_MAX_SLOTS, 0, 0);
+    expect_route(2, sparse, MXIP_MAX_SLOTS, 1, 2);
+    expect_route(3, sparse, MXIP_MAX_SLOTS, 0, 1);
+
+    for (i = 0; i < MXIP_MAX_SLOTS; ++i) {
+        expect_route(i, all, MXIP_MAX_SLOTS, 1, i);
+    }
+
+    /* Out-of-range is rejected by the public entry points; helper passes through. */
+    expect_route(4, NULL, 0, 0, 4);
+
+    printf("slot route tests passed\n");
+    return 0;
+}
+EOF
+cc -std=c11 -Wall -Wextra -o "${SLOT_TEST_DIR}/slot_route_test" \
+  "${SLOT_TEST_DIR}/slot_route_test.c" > "${EVIDENCE_DIR}/slot-route.log" 2>&1
+"${SLOT_TEST_DIR}/slot_route_test" >> "${EVIDENCE_DIR}/slot-route.log" 2>&1
+record "  PASS: slot merge equivalence classes (log: slot-route.log)"
+
+# 5. Isolated CrossOver bottle install/status/uninstall E2E
+record ""
+record "[5/5] Isolated CrossOver bottle install/status/uninstall E2E"
 TMP_BOTTLES="$(mktemp -d /tmp/macxinput-verify-bottles.XXXXXX)"
-trap 'rm -rf "${TMP_BOTTLES}"' EXIT
 
 BOTTLE="${TMP_BOTTLES}/TestBottle"
 SYS32="${BOTTLE}/drive_c/windows/system32"
@@ -134,6 +195,8 @@ mkdir -p "${SYS32}"
 printf "ORIGINAL_14" > "${SYS32}/xinput1_4.dll"
 printf "ORIGINAL_13" > "${SYS32}/xinput1_3.dll"
 # Intentionally leave xinput9_1_0.dll absent to test .macxinput.absent marker
+WINE_XINPUT="${TMP_BOTTLES}/wine-xinput1_4.dll"
+printf "WINE_ORIGINAL_XINPUT14" > "${WINE_XINPUT}"
 cat > "${BOTTLE}/user.reg" << 'EOF'
 WINE REGISTRY Version 2
 
@@ -145,7 +208,8 @@ EOF
   echo "--- list ---"
   "${ROOT_DIR}/Scripts/install-wine-dll.sh" list --bottles-dir "${TMP_BOTTLES}"
   echo "--- install ---"
-  "${ROOT_DIR}/Scripts/install-wine-dll.sh" install TestBottle --bottles-dir "${TMP_BOTTLES}"
+  "${ROOT_DIR}/Scripts/install-wine-dll.sh" install TestBottle \
+    --bottles-dir "${TMP_BOTTLES}" --crossover-xinput "${WINE_XINPUT}"
   echo "--- user.reg after install ---"
   cat "${BOTTLE}/user.reg"
 } > "${EVIDENCE_DIR}/bottle-e2e.log" 2>&1
@@ -161,6 +225,69 @@ grep -q '"xinput1_4"="native,builtin"' "${BOTTLE}/user.reg"
 grep -q '"xinput1_3"="native,builtin"' "${BOTTLE}/user.reg"
 grep -q '"xinput9_1_0"="native,builtin"' "${BOTTLE}/user.reg"
 grep -q '"d3d11"="native,builtin"' "${BOTTLE}/user.reg"
+[[ -L "${SYS32}/xinput1_4_wine.dll" ]]
+[[ "$(readlink "${SYS32}/xinput1_4_wine.dll")" == "${WINE_XINPUT}" ]]
+[[ -f "${BOTTLE}/.macxinput-bridge.json" ]]
+
+python3 - "${BOTTLE}/.macxinput-bridge.json" \
+  "${ROOT_DIR}/.build/wine-dll/xinput1_4.dll" "${WINE_XINPUT}" << 'PYEOF'
+import hashlib
+import json
+import sys
+
+manifest_path, bridge_path, source_path = sys.argv[1:4]
+with open(manifest_path, "r", encoding="utf-8") as f:
+    meta = json.load(f)
+with open(bridge_path, "rb") as f:
+    bridge_sha = hashlib.sha256(f.read()).hexdigest()
+with open(source_path, "rb") as f:
+    source_sha = hashlib.sha256(f.read()).hexdigest()
+assert meta["version"] == 1, meta
+assert meta["bridgeDllSha256"] == bridge_sha, meta
+assert meta["fallbackMode"] == "symlink", meta
+assert meta["fallbackTarget"] == source_path, meta
+assert meta["fallbackSha256"] == source_sha, meta
+PYEOF
+
+set +e
+"${ROOT_DIR}/Scripts/install-wine-dll.sh" status TestBottle \
+  --bottles-dir "${TMP_BOTTLES}" > "${EVIDENCE_DIR}/status-healthy.log" 2>&1
+STATUS_HEALTHY_RC=$?
+set -e
+[[ "${STATUS_HEALTHY_RC}" -eq 0 ]]
+grep -q "OK" "${EVIDENCE_DIR}/status-healthy.log"
+
+mv "${WINE_XINPUT}" "${WINE_XINPUT}.moved"
+set +e
+"${ROOT_DIR}/Scripts/install-wine-dll.sh" status TestBottle \
+  --bottles-dir "${TMP_BOTTLES}" > "${EVIDENCE_DIR}/status-broken-symlink.log" 2>&1
+STATUS_BROKEN_RC=$?
+set -e
+mv "${WINE_XINPUT}.moved" "${WINE_XINPUT}"
+[[ "${STATUS_BROKEN_RC}" -eq 1 ]]
+grep -q "ISSUE" "${EVIDENCE_DIR}/status-broken-symlink.log"
+grep -q "broken fallback symlink" "${EVIDENCE_DIR}/status-broken-symlink.log"
+
+cp "${SYS32}/xinput1_4.dll" "${SYS32}/xinput1_4.dll.saved"
+printf "TAMPERED" >> "${SYS32}/xinput1_4.dll"
+set +e
+"${ROOT_DIR}/Scripts/install-wine-dll.sh" status TestBottle \
+  --bottles-dir "${TMP_BOTTLES}" > "${EVIDENCE_DIR}/status-modified.log" 2>&1
+STATUS_MODIFIED_RC=$?
+set -e
+cp "${SYS32}/xinput1_4.dll.saved" "${SYS32}/xinput1_4.dll"
+rm -f "${SYS32}/xinput1_4.dll.saved"
+[[ "${STATUS_MODIFIED_RC}" -eq 1 ]]
+grep -q "ISSUE" "${EVIDENCE_DIR}/status-modified.log"
+grep -q "modified bridge DLL: xinput1_4.dll" "${EVIDENCE_DIR}/status-modified.log"
+
+set +e
+"${ROOT_DIR}/Scripts/install-wine-dll.sh" status --bottles-dir "${TMP_BOTTLES}" \
+  > "${EVIDENCE_DIR}/status-all.log" 2>&1
+STATUS_ALL_RC=$?
+set -e
+[[ "${STATUS_ALL_RC}" -eq 0 ]]
+grep -q "TestBottle" "${EVIDENCE_DIR}/status-all.log"
 
 {
   echo "--- uninstall ---"
@@ -174,11 +301,101 @@ grep -q '"d3d11"="native,builtin"' "${BOTTLE}/user.reg"
 [[ ! -e "${SYS32}/xinput9_1_0.dll" ]]
 [[ ! -e "${SYS32}/xinput1_4.dll.macxinput.bak" ]]
 [[ ! -e "${SYS32}/xinput9_1_0.dll.macxinput.absent" ]]
+[[ ! -e "${SYS32}/xinput1_4_wine.dll" && ! -L "${SYS32}/xinput1_4_wine.dll" ]]
+[[ ! -e "${BOTTLE}/.macxinput-bridge.json" ]]
 ! grep -q '"xinput1_4"=' "${BOTTLE}/user.reg"
 ! grep -q '"xinput1_3"=' "${BOTTLE}/user.reg"
 ! grep -q '"xinput9_1_0"=' "${BOTTLE}/user.reg"
 grep -q '"d3d11"="native,builtin"' "${BOTTLE}/user.reg"
 
-record "  PASS: isolated bottle list/install/uninstall & user.reg roundtrip (log: bottle-e2e.log)"
+set +e
+"${ROOT_DIR}/Scripts/install-wine-dll.sh" status TestBottle \
+  --bottles-dir "${TMP_BOTTLES}" > "${EVIDENCE_DIR}/status-uninstalled.log" 2>&1
+STATUS_UNINSTALLED_RC=$?
+set -e
+[[ "${STATUS_UNINSTALLED_RC}" -eq 0 ]]
+grep -q "NOT_INSTALLED" "${EVIDENCE_DIR}/status-uninstalled.log"
+
+# Deterministic copy-mode fixture for the status inspector.
+COPY_BOTTLE="${TMP_BOTTLES}/CopyBottle"
+COPY_SYS32="${COPY_BOTTLE}/drive_c/windows/system32"
+mkdir -p "${COPY_SYS32}"
+for dll in xinput1_4.dll xinput1_3.dll xinput9_1_0.dll; do
+  cp "${ROOT_DIR}/.build/wine-dll/${dll}" "${COPY_SYS32}/${dll}"
+done
+printf "WINE_FALLBACK_COPY" > "${COPY_SYS32}/xinput1_4_wine.dll"
+cat > "${COPY_BOTTLE}/user.reg" << 'EOF'
+WINE REGISTRY Version 2
+
+[Software\\Wine\\DllOverrides] 1700000000
+"xinput1_4"="native,builtin"
+"xinput1_3"="native,builtin"
+"xinput9_1_0"="native,builtin"
+EOF
+python3 - "${COPY_BOTTLE}/.macxinput-bridge.json" \
+  "${ROOT_DIR}/.build/wine-dll/xinput1_4.dll" "${COPY_SYS32}/xinput1_4_wine.dll" << 'PYEOF'
+import hashlib
+import json
+import sys
+
+manifest_path, bridge_path, fallback_path = sys.argv[1:4]
+
+
+def sha256(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+with open(manifest_path, "w", encoding="utf-8") as f:
+    json.dump(
+        {
+            "version": 1,
+            "bridgeDllSha256": sha256(bridge_path),
+            "fallbackMode": "copy",
+            "fallbackTarget": None,
+            "fallbackSha256": sha256(fallback_path),
+        },
+        f,
+        indent=2,
+        sort_keys=True,
+    )
+    f.write("\n")
+PYEOF
+
+set +e
+"${ROOT_DIR}/Scripts/install-wine-dll.sh" status CopyBottle \
+  --bottles-dir "${TMP_BOTTLES}" > "${EVIDENCE_DIR}/status-copy-healthy.log" 2>&1
+STATUS_COPY_RC=$?
+set -e
+[[ "${STATUS_COPY_RC}" -eq 0 ]]
+grep -q "OK" "${EVIDENCE_DIR}/status-copy-healthy.log"
+
+python3 - "${COPY_BOTTLE}/user.reg" << 'PYEOF'
+import sys
+
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8") as f:
+    content = f.read()
+content = content.replace('"xinput9_1_0"="native,builtin"\n', "")
+with open(path, "w", encoding="utf-8") as f:
+    f.write(content)
+PYEOF
+
+set +e
+"${ROOT_DIR}/Scripts/install-wine-dll.sh" status CopyBottle \
+  --bottles-dir "${TMP_BOTTLES}" > "${EVIDENCE_DIR}/status-missing-override.log" 2>&1
+STATUS_OVERRIDE_RC=$?
+set -e
+[[ "${STATUS_OVERRIDE_RC}" -eq 1 ]]
+grep -q "missing DllOverride: xinput9_1_0" "${EVIDENCE_DIR}/status-missing-override.log"
+
+set +e
+"${ROOT_DIR}/Scripts/install-wine-dll.sh" status /does/not/exist \
+  --bottles-dir "${TMP_BOTTLES}" > "${EVIDENCE_DIR}/status-invalid.log" 2>&1
+STATUS_INVALID_RC=$?
+set -e
+[[ "${STATUS_INVALID_RC}" -eq 2 ]]
+
+record "  PASS: bottle install/status/uninstall, fallback symlink, metadata, anomaly detection (log: bottle-e2e.log)"
 record ""
 record "ALL SMOKE CHECKS PASSED."
