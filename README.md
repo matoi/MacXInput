@@ -54,8 +54,12 @@ Allows 64-bit Windows games inside CrossOver/Wine (such as *Street Fighter 6*) t
    # ./Scripts/install-wine-dll.sh uninstall Steam
    ```
    *(Using `native,builtin` keeps 32-bit Steam working with Wine's builtin 32-bit DLLs while 64-bit games use the native bridge DLL. The installer also links `xinput1_4_wine.dll` so macOS-paired wireless controllers handled natively by CrossOver/Wine keep working and are merged into free XInput player slots alongside MacXInput controllers. The menu bar app displays a warning if an installed bottle's bridge is overwritten or has a broken fallback link.)*
-3. In Steam, disable **Steam Input** for the target game if it intercepts controller input.
+3. In Steam, disable **Steam Input** (in the game's Properties > Controller, and in Steam's Controller settings if needed). Besides preventing double input, leaving Steam Input enabled under CrossOver with MSync can cause `steam.exe` / `winedevice.exe` to hang on exit and remain orphaned.
 4. In the `MacXInput.app` menu bar, open the target controller under **Controllers** and select **CrossOver XInput (Shared Memory)**.
+
+> [!NOTE]
+> **CrossOver + Steam exit behavior (not caused by MacXInput):**
+> Launching a game directly via CrossOver's per-game `.app` shortcut (generated from Steam's `.url` file, e.g. `steam://rungameid/...`) keeps `steam.exe` running in the background after the game closes, which makes macOS show the game as still running and leaves Dock icons such as `steamsysinfo.exe` (`steamwebhelper.exe`). To exit cleanly, launch **Steam.app** first, start the game from the Steam library, and use **Steam > Exit** after closing the game (or reopen **Steam.app** to bring the hidden window back and choose **Steam > Exit**).
 
 > [!CAUTION]
 > Replacing `xinput*.dll` inside a CrossOver bottle is intended for Wine/CrossOver environments only. Use at your own discretion with online games that enforce strict anti-cheat or tamper policies.
@@ -64,20 +68,27 @@ Allows 64-bit Windows games inside CrossOver/Wine (such as *Street Fighter 6*) t
 
 Each connected controller can use a different output backend. In the menu bar, open **Controllers**, then the controller's submenu:
 
-- **Enabled** — toggle this controller without affecting others.
+- **Enabled** — toggle this controller without affecting others (persisted across restarts; disabling releases its XInput slot).
 - **Keyboard (CGEvent)** — send macOS key events through the current keymap.
 - **CrossOver XInput (Shared Memory)** — expose a native XInput player slot (`P1`–`P4`) to CrossOver/Wine.
+- **Player Slot (`Auto` / `P1`–`P4`)** — assign a preferred XInput player slot (swapping or displacing an existing occupant automatically).
 
-The parent controller item shows the active mode, for example `[Keyboard]` or `[XInput P1]`. Switching one controller's mode stops and re-attaches only that controller; other controllers keep running. Reloading the keymap re-attaches only keyboard-mode controllers. The shared memory bridge stays alive while at least one controller is in CrossOver XInput mode and is released when none remain.
+The parent controller item shows the active mode and USB interface (`if=<N>`), for example `[XInput P1] Vendor Product (VID:PID, if=3)`. Switching one controller's mode stops and re-attaches only that controller; other controllers keep running. Reloading the keymap re-attaches only keyboard-mode controllers. The shared memory bridge stays alive while at least one enabled controller is in CrossOver XInput mode and is released when none remain.
 
-Per-controller modes are saved to `~/.config/macxinput/settings.json`:
+Per-controller modes, enabled states, and preferred player slots are saved to `~/.config/macxinput/settings.json`:
 
 ```json
 {
   "defaultOutputMode" : "keyboard",
+  "enabledStates" : {
+    "045E:028E:if=3" : false
+  },
   "outputModes" : {
     "045E:028E:if=0:sn=ABC123" : "crossoverXInput",
     "045E:028E:if=0:sn=DEF456" : "keyboard"
+  },
+  "preferredPlayerSlots" : {
+    "045E:028E:if=0:sn=ABC123" : 0
   }
 }
 ```
