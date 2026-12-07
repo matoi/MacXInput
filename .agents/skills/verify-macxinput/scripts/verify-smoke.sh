@@ -103,22 +103,29 @@ cmp -s "${ROOT_DIR}/.build/wine-dll/xinput1_4.dll" "${ROOT_DIR}/.build/wine-dll/
 
 x86_64-w64-mingw32-objdump -p "${ROOT_DIR}/.build/wine-dll/xinput1_4.dll" > "${EVIDENCE_DIR}/dll-exports.txt"
 python3 - "${EVIDENCE_DIR}/dll-exports.txt" << 'PYEOF'
+import re
 import sys
+
 text = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read()
-required = [
-    "XInputEnable",
-    "XInputGetState",
-    "XInputSetState",
-    "XInputGetCapabilities",
-    "XInputGetDSoundAudioDeviceGuids",
-    "XInputGetBatteryInformation",
-    "XInputGetKeystroke",
-    "XInputGetAudioDeviceIds",
-    "XInputGetStateEx",
-]
-for sym in required:
-    assert sym in text, f"Missing exported symbol: {sym}"
-assert "+base[ 100]" in text or "100" in text.split("XInputGetStateEx")[0].splitlines()[-1], "XInputGetStateEx must be ordinal 100"
+expected_ordinals = {
+    "XInputGetState": 2,
+    "XInputSetState": 3,
+    "XInputGetCapabilities": 4,
+    "XInputEnable": 5,
+    "XInputGetDSoundAudioDeviceGuids": 6,
+    "XInputGetBatteryInformation": 7,
+    "XInputGetKeystroke": 8,
+    "XInputGetAudioDeviceIds": 10,
+    "XInputGetStateEx": 100,
+}
+found = {}
+for line in text.splitlines():
+    m = re.search(r"\[\s*\d+\]\s+\+base\[\s*(\d+)\]\s+[0-9a-fA-F]+\s+(\S+)", line)
+    if m:
+        found[m.group(2)] = int(m.group(1))
+for sym, expected in expected_ordinals.items():
+    assert sym in found, f"Missing exported symbol: {sym}"
+    assert found[sym] == expected, f"Wrong ordinal for {sym}: expected {expected}, got {found[sym]}"
 PYEOF
 record "  PASS: 3 DLLs built and 9 XInput exports verified (log: wine-dll.log, dll-exports.txt)"
 

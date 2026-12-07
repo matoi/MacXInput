@@ -170,21 +170,35 @@ public final class SharedMemoryBridge: @unchecked Sendable {
 }
 
 /// XInputOutput adapter that writes into a single player slot (0..3) of `SharedMemoryBridge`.
+///
+/// Deduplicates identical consecutive snapshots so high-polling controllers (e.g. 1000–3000 Hz)
+/// only advance `dwPacketNumber` and touch the seqlock when input state actually changes.
 public final class SharedMemoryOutput: XInputOutput {
   private let bridge: SharedMemoryBridge
   public let slot: Int
+  private var lastState: XInputState?
+  private var isConnected: Bool = false
 
   public init(bridge: SharedMemoryBridge, slot: Int) {
     self.bridge = bridge
     self.slot = slot
     bridge.write(slot: slot, state: .neutral, connected: true)
+    self.lastState = .neutral
+    self.isConnected = true
   }
 
   public func handle(_ state: XInputState, timestamp: UInt64) {
+    if isConnected && lastState == state {
+      return
+    }
     bridge.write(slot: slot, state: state, connected: true)
+    lastState = state
+    isConnected = true
   }
 
   public func releaseAll() {
     bridge.disconnect(slot: slot)
+    lastState = nil
+    isConnected = false
   }
 }

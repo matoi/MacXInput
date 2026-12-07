@@ -426,6 +426,38 @@ struct SharedMemoryBridgeTests {
     #expect(bridge.read(slot: -1) == nil)
     #expect(bridge.read(slot: 4) == nil)
   }
+
+  @Test("SharedMemoryOutput deduplicates unchanged states and reconnects after releaseAll")
+  func deduplicatesUnchangedStates() throws {
+    let tempPath = "/tmp/macxinput-test-\(UUID().uuidString).shm"
+    defer { unlink(tempPath) }
+
+    let bridge = try SharedMemoryBridge(path: tempPath)
+    let output = SharedMemoryOutput(bridge: bridge, slot: 1)
+
+    let initial = bridge.read(slot: 1)
+    #expect(initial?.connected == true)
+    #expect(initial?.packetNumber == 1)
+
+    // Repeated neutral reports must not advance packetNumber
+    output.handle(.neutral, timestamp: 1)
+    output.handle(.neutral, timestamp: 2)
+    #expect(bridge.read(slot: 1)?.packetNumber == 1)
+
+    // State transition must advance packetNumber once
+    let pressed = XInputState(buttons: [.a])
+    output.handle(pressed, timestamp: 3)
+    output.handle(pressed, timestamp: 4)
+    #expect(bridge.read(slot: 1)?.packetNumber == 2)
+    #expect(bridge.read(slot: 1)?.state == pressed)
+
+    // After releaseAll, even an identical state must reconnect the slot
+    output.releaseAll()
+    #expect(bridge.read(slot: 1)?.connected == false)
+    output.handle(pressed, timestamp: 5)
+    #expect(bridge.read(slot: 1)?.connected == true)
+    #expect(bridge.read(slot: 1)?.state == pressed)
+  }
 }
 
 @Suite("BottleHealthChecker Tests")
