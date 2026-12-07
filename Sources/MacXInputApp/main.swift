@@ -105,7 +105,8 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     } else {
       for snapshot in latestSnapshots {
         let modeLabel = "[\(outputModeLabel(for: snapshot))]"
-        let baseName = "\(snapshot.vendorName) \(snapshot.productName) (\(snapshot.vidPidString))"
+        let baseName =
+          "\(snapshot.vendorName) \(snapshot.productName) (\(snapshot.vidPidString), if=\(snapshot.interfaceNumber))"
         let title: String
         if let error = snapshot.errorMessage {
           title = "\(modeLabel) \(baseName) — Error: \(error)"
@@ -216,6 +217,38 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     crossoverItem.state = snapshot.outputMode == .crossoverXInput ? .on : .off
     submenu.addItem(crossoverItem)
 
+    submenu.addItem(.separator())
+
+    let slotMenuTitle: String
+    if let preferred = snapshot.preferredPlayerSlot {
+      slotMenuTitle = "Player Slot (P\(preferred + 1))"
+    } else {
+      slotMenuTitle = "Player Slot (Auto)"
+    }
+    let slotMenuItem = NSMenuItem(title: slotMenuTitle, action: nil, keyEquivalent: "")
+    let slotSubmenu = NSMenu()
+    let slotChoices: [(title: String, tag: Int, slot: Int?)] = [
+      ("Auto", -1, nil),
+      ("P1", 0, 0),
+      ("P2", 1, 1),
+      ("P3", 2, 2),
+      ("P4", 3, 3),
+    ]
+    for choice in slotChoices {
+      let choiceItem = NSMenuItem(
+        title: choice.title,
+        action: #selector(selectPlayerSlot(_:)),
+        keyEquivalent: ""
+      )
+      choiceItem.target = self
+      choiceItem.representedObject = snapshot.id
+      choiceItem.tag = choice.tag
+      choiceItem.state = snapshot.preferredPlayerSlot == choice.slot ? .on : .off
+      slotSubmenu.addItem(choiceItem)
+    }
+    slotMenuItem.submenu = slotSubmenu
+    submenu.addItem(slotMenuItem)
+
     return submenu
   }
 
@@ -261,6 +294,12 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     guard let id = sender.representedObject as? ControllerID else { return }
     let currentlyEnabled = sender.state == .on
     manager.setControllerEnabled(id, enabled: !currentlyEnabled)
+  }
+
+  @objc private func selectPlayerSlot(_ sender: NSMenuItem) {
+    guard let id = sender.representedObject as? ControllerID else { return }
+    let preferredSlot: Int? = sender.tag >= 0 ? sender.tag : nil
+    manager.setPreferredPlayerSlot(preferredSlot, for: id)
   }
 
   @objc private func openAccessibilitySettings() {

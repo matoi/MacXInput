@@ -35,17 +35,19 @@ public struct ManagedControllerSnapshot: Equatable, Sendable {
   public let vendorName: String
   public let productName: String
   public let vidPidString: String
+  public let interfaceNumber: UInt8
   public let persistenceKey: String
   public let outputMode: OutputMode
   public let isEnabled: Bool
   public let playerSlot: Int?
+  public let preferredPlayerSlot: Int?
   public let errorMessage: String?
 
   public var displayName: String {
     if let playerSlot {
-      return "P\(playerSlot + 1): \(vendorName) \(productName) (\(vidPidString))"
+      return "P\(playerSlot + 1): \(vendorName) \(productName) (\(vidPidString), if=\(interfaceNumber))"
     }
-    return "\(vendorName) \(productName) (\(vidPidString))"
+    return "\(vendorName) \(productName) (\(vidPidString), if=\(interfaceNumber))"
   }
 }
 
@@ -99,6 +101,7 @@ public final class XUSBControllerManager: @unchecked Sendable {
     var playerSlots = PlayerSlotAllocator()
     var sessionOutputModes: [ControllerID: OutputMode] = [:]
     var slots: [ControllerID: Slot] = [:]
+    var disabledDevices: [ControllerID: XUSBDeviceInfo] = [:]
     var disabledIDs: Set<ControllerID> = []
     var failedDevices: [ControllerID: (device: XUSBDeviceInfo, message: String)] = [:]
   }
@@ -216,6 +219,7 @@ public final class XUSBControllerManager: @unchecked Sendable {
       let activeSlots: [Slot] = state.withLock { current in
         let list = Array(current.slots.values)
         current.slots.removeAll()
+        current.disabledDevices.removeAll()
         current.playerSlots = PlayerSlotAllocator()
         current.failedDevices.removeAll()
         current.sharedMemory = nil
@@ -264,7 +268,9 @@ public final class XUSBControllerManager: @unchecked Sendable {
           self.state.withLock { current in
             current.sessionOutputModes[id] = mode
 
-            let device = current.slots[id]?.device ?? current.failedDevices[id]?.device
+            let device =
+              current.slots[id]?.device ?? current.disabledDevices[id]
+              ?? current.failedDevices[id]?.device
             if let device {
               current.settings.setOutputMode(mode, forPersistenceKey: device.persistenceKey)
             }
@@ -279,6 +285,8 @@ public final class XUSBControllerManager: @unchecked Sendable {
                 slotToDetach = slot
                 deviceToAttach = slot.device
               }
+            } else if current.disabledDevices[id] != nil {
+              current.playerSlots.release(id)
             } else if let device {
               current.failedDevices.removeValue(forKey: id)
               deviceToAttach = device
@@ -307,31 +315,148 @@ public final class XUSBControllerManager: @unchecked Sendable {
   }
 
   /// Toggles a single controller on or off without disturbing other connected controllers.
+  ///
+  /// Disabling a controller persists the disabled state and frees any occupied XInput player slot
+  /// so other controllers can use it. Re-enabling re-attaches the controller and allocates a slot.
   public func setControllerEnabled(_ id: ControllerID, enabled: Bool) {
-    let (slotToRelease, snapshots, globalEnabled): (Slot?, [ManagedControllerSnapshot], Bool) =
-      state.withLock { current in
-        if enabled {
-          current.disabledIDs.remove(id)
-        } else {
-          current.disabledIDs.insert(id)
-        }
+    hotplugQueue.async { [weak self] in
+      guard let self else { return }
 
-        var releaseSlot: Slot?
-        if let slot = current.slots[id] {
-          slot.individuallyEnabled = enabled
-          let effective = current.globalEnabled && enabled
-          slot.enabledGate.withLock { $0 = effective }
-          if !effective {
-            releaseSlot = slot
+      let action:
+        (
+          slotToDetach: Slot?,
+          deviceToAttach: XUSBDeviceInfo?,
+          settingsToSave: ControllerSettings?
+        ) = self.state.withLock { current in
+          if enabled {
+            current.disabledIDs.remove(id)
+          } else {
+            current.disabledIDs.insert(id)
           }
-        }
-        return (
-          releaseSlot, Self.buildSnapshots(from: current), current.globalEnabled
-        )
-      }
 
-    slotToRelease?.output.releaseAll()
-    onChange(snapshots, globalEnabled)
+          let device =
+            current.slots[id]?.device ?? current.disabledDevices[id]
+            ?? current.failedDevices[id]?.device
+          if let device {
+            current.settings.setEnabled(enabled, forPersistenceKey: device.persistenceKey)
+          }
+
+          var slotToDetach: Slot?
+          var deviceToAttach: XUSBDeviceInfo?
+
+          if !enabled {
+            if let slot = current.slots.removeValue(forKey: id) {
+              current.playerSlots.release(id)
+              current.disabledDevices[id] = slot.device
+              slotToDetach = slot
+            } else if let failed = current.failedDevices.removeValue(forKey: id) {
+              current.playerSlots.release(id)
+              current.disabledDevices[id] = failed.device
+            }
+          } else {
+            if let paused = current.disabledDevices.removeValue(forKey: id) {
+              deviceToAttach = paused
+            } else if let slot = current.slots[id] {
+              slot.individuallyEnabled = true
+              let effective = current.globalEnabled
+              slot.enabledGate.withLock { $0 = effective }
+            } else if let failed = current.failedDevices.removeValue(forKey: id) {
+              deviceToAttach = failed.device
+            }
+          }
+
+          return (slotToDetach, deviceToAttach, device == nil ? nil : current.settings)
+        }
+
+      if let slot = action.slotToDetach {
+        self.detach(slot)
+      }
+      self.releaseSharedMemoryIfUnused()
+
+      if let settings = action.settingsToSave {
+        try? settings.save(to: self.settingsURL)
+      }
+      if let device = action.deviceToAttach {
+        self.attach(device)
+      }
+      self.notifyChange()
+    }
+  }
+
+  /// Sets or clears (`nil` = Auto) the preferred XInput player slot (`0..<4`) for a controller.
+  ///
+  /// Persists the preference and immediately re-attaches affected controller(s) if the slot changes
+  /// (including any controller displaced or swapped from the requested slot).
+  public func setPreferredPlayerSlot(_ preferredSlot: Int?, for id: ControllerID) {
+    hotplugQueue.async { [weak self] in
+      guard let self else { return }
+
+      let action:
+        (
+          slotsToDetach: [Slot],
+          devicesToAttach: [XUSBDeviceInfo],
+          settingsToSave: ControllerSettings?
+        ) = self.state.withLock { current in
+          let device =
+            current.slots[id]?.device ?? current.disabledDevices[id]
+            ?? current.failedDevices[id]?.device
+          guard let device else {
+            return ([], [], nil)
+          }
+
+          current.settings.setPreferredPlayerSlot(
+            preferredSlot,
+            forPersistenceKey: device.persistenceKey
+          )
+
+          var slotsToDetach: [Slot] = []
+          var devicesToAttach: [XUSBDeviceInfo] = []
+
+          if let activeSlot = current.slots[id], activeSlot.mode == .crossoverXInput {
+            let result = current.playerSlots.assign(
+              id,
+              mode: .crossoverXInput,
+              enabled: true,
+              preferredSlot: preferredSlot
+            )
+            if result.slot != activeSlot.playerSlot {
+              current.slots.removeValue(forKey: id)
+              slotsToDetach.append(activeSlot)
+              devicesToAttach.append(activeSlot.device)
+            }
+            if let displacedID = result.displacedID,
+               let displacedSlot = current.slots.removeValue(forKey: displacedID)
+            {
+              let newDisplacedSlot = current.playerSlots.assignedSlot(for: displacedID)
+              if current.settings.preferredPlayerSlot(
+                forPersistenceKey: displacedSlot.device.persistenceKey
+              ) == preferredSlot {
+                current.settings.setPreferredPlayerSlot(
+                  newDisplacedSlot,
+                  forPersistenceKey: displacedSlot.device.persistenceKey
+                )
+              }
+              slotsToDetach.append(displacedSlot)
+              devicesToAttach.append(displacedSlot.device)
+            }
+          }
+
+          return (slotsToDetach, devicesToAttach, current.settings)
+        }
+
+      for slot in action.slotsToDetach {
+        self.detach(slot)
+      }
+      self.releaseSharedMemoryIfUnused()
+
+      if let settings = action.settingsToSave {
+        try? settings.save(to: self.settingsURL)
+      }
+      for (index, device) in action.devicesToAttach.enumerated() {
+        self.attach(device, allowDisplace: index == 0)
+      }
+      self.notifyChange()
+    }
   }
 
   /// Replaces the active keyboard profile and re-attaches only keyboard-mode controllers.
@@ -370,14 +495,17 @@ public final class XUSBControllerManager: @unchecked Sendable {
     let discovered = XUSBDeviceDiscovery.listDevices()
     let discoveredIDs = Set(discovered.map(ControllerID.init(device:)))
 
-    // Prune stale failure entries for devices that were unplugged.
+    // Prune stale entries for devices that were unplugged.
     state.withLock { current in
       current.failedDevices = current.failedDevices.filter { discoveredIDs.contains($0.key) }
+      current.disabledDevices = current.disabledDevices.filter { discoveredIDs.contains($0.key) }
     }
 
     for device in discovered {
       let id = ControllerID(device: device)
-      let alreadyManaged = state.withLock { $0.slots[id] != nil }
+      let alreadyManaged = state.withLock {
+        $0.slots[id] != nil || $0.disabledDevices[id] != nil
+      }
       if alreadyManaged { continue }
       attach(device)
     }
@@ -385,28 +513,45 @@ public final class XUSBControllerManager: @unchecked Sendable {
     notifyChange()
   }
 
-  private func attach(_ device: XUSBDeviceInfo) {
+  private func attach(_ device: XUSBDeviceInfo, allowDisplace: Bool = true) {
     let id = ControllerID(device: device)
     let plan:
       (
         profile: KeyboardProfile, mode: OutputMode, globalEnabled: Bool,
-        individuallyEnabled: Bool, existingBridge: SharedMemoryBridge?
+        individuallyEnabled: Bool, preferredSlot: Int?, existingBridge: SharedMemoryBridge?
       ) = state.withLock { current in
         let mode = Self.resolveOutputMode(
           for: device,
           settings: current.settings,
           sessionOverrides: current.sessionOutputModes
         )
+        let persistedEnabled = current.settings.isEnabled(forPersistenceKey: device.persistenceKey)
+        let individuallyEnabled = persistedEnabled && !current.disabledIDs.contains(id)
+        let preferredSlot = current.settings.preferredPlayerSlot(
+          forPersistenceKey: device.persistenceKey
+        )
         return (
           current.profile,
           mode,
           current.globalEnabled,
-          !current.disabledIDs.contains(id),
+          individuallyEnabled,
+          preferredSlot,
           current.sharedMemory
         )
       }
 
+    if !plan.individuallyEnabled {
+      state.withLock { current in
+        current.playerSlots.release(id)
+        current.disabledDevices[id] = device
+        current.failedDevices.removeValue(forKey: id)
+      }
+      releaseSharedMemoryIfUnused()
+      return
+    }
+
     var createdOutput: (any XInputOutput)?
+    var displacedSlotToReattach: Slot?
     do {
       let output: any XInputOutput
       let assignedPlayerSlot: Int?
@@ -423,17 +568,28 @@ public final class XUSBControllerManager: @unchecked Sendable {
           bridge = try SharedMemoryBridge()
         }
 
-        let playerSlot: Int? = state.withLock { current in
-          guard let slot = current.playerSlots.assign(id, mode: .crossoverXInput) else {
-            return nil
+        let assignment: (slot: Int?, displacedSlot: Slot?) = state.withLock { current in
+          let result = current.playerSlots.assign(
+            id,
+            mode: .crossoverXInput,
+            enabled: true,
+            preferredSlot: allowDisplace ? plan.preferredSlot : nil
+          )
+          guard let slot = result.slot else {
+            return (nil, nil)
           }
           if current.sharedMemory == nil {
             current.sharedMemory = bridge
           }
-          return slot
+          let displaced = result.displacedID.flatMap { current.slots.removeValue(forKey: $0) }
+          return (slot, displaced)
         }
-        guard let playerSlot else {
+        guard let playerSlot = assignment.slot else {
           throw XUSBTransportError.openFailed("All 4 XInput player slots are occupied")
+        }
+        if let displaced = assignment.displacedSlot {
+          detach(displaced)
+          displacedSlotToReattach = displaced
         }
         output = SharedMemoryOutput(bridge: bridge, slot: playerSlot)
         assignedPlayerSlot = playerSlot
@@ -467,7 +623,11 @@ public final class XUSBControllerManager: @unchecked Sendable {
       try reader.start(pipelineDepth: 4)
       state.withLock { current in
         current.slots[id] = slot
+        current.disabledDevices.removeValue(forKey: id)
         current.failedDevices.removeValue(forKey: id)
+      }
+      if let displaced = displacedSlotToReattach {
+        attach(displaced.device, allowDisplace: false)
       }
     } catch {
       createdOutput?.releaseAll()
@@ -477,6 +637,9 @@ public final class XUSBControllerManager: @unchecked Sendable {
           current.sharedMemory = nil
         }
         current.failedDevices[id] = (device: device, message: "\(error)")
+      }
+      if let displaced = displacedSlotToReattach {
+        attach(displaced.device, allowDisplace: false)
       }
     }
   }
@@ -525,14 +688,44 @@ public final class XUSBControllerManager: @unchecked Sendable {
         vendorName: slot.device.vendorName,
         productName: slot.device.productName,
         vidPidString: slot.device.vidPidString,
+        interfaceNumber: slot.device.interfaceNumber,
         persistenceKey: slot.device.persistenceKey,
         outputMode: slot.mode,
         isEnabled: slot.individuallyEnabled,
         playerSlot: slot.playerSlot,
+        preferredPlayerSlot: current.settings.preferredPlayerSlot(
+          forPersistenceKey: slot.device.persistenceKey
+        ),
         errorMessage: nil
       )
     }
-    for (id, failure) in current.failedDevices where current.slots[id] == nil {
+    for (id, device) in current.disabledDevices where current.slots[id] == nil {
+      let mode = resolveOutputMode(
+        for: device,
+        settings: current.settings,
+        sessionOverrides: current.sessionOutputModes
+      )
+      list.append(
+        ManagedControllerSnapshot(
+          id: id,
+          vendorName: device.vendorName,
+          productName: device.productName,
+          vidPidString: device.vidPidString,
+          interfaceNumber: device.interfaceNumber,
+          persistenceKey: device.persistenceKey,
+          outputMode: mode,
+          isEnabled: false,
+          playerSlot: nil,
+          preferredPlayerSlot: current.settings.preferredPlayerSlot(
+            forPersistenceKey: device.persistenceKey
+          ),
+          errorMessage: nil
+        )
+      )
+    }
+    for (id, failure) in current.failedDevices
+      where current.slots[id] == nil && current.disabledDevices[id] == nil
+    {
       let mode = resolveOutputMode(
         for: failure.device,
         settings: current.settings,
@@ -544,14 +737,23 @@ public final class XUSBControllerManager: @unchecked Sendable {
           vendorName: failure.device.vendorName,
           productName: failure.device.productName,
           vidPidString: failure.device.vidPidString,
+          interfaceNumber: failure.device.interfaceNumber,
           persistenceKey: failure.device.persistenceKey,
           outputMode: mode,
           isEnabled: false,
           playerSlot: nil,
+          preferredPlayerSlot: current.settings.preferredPlayerSlot(
+            forPersistenceKey: failure.device.persistenceKey
+          ),
           errorMessage: failure.message
         )
       )
     }
-    return list.sorted { $0.id.locationID < $1.id.locationID }
+    return list.sorted {
+      if $0.id.locationID != $1.id.locationID {
+        return $0.id.locationID < $1.id.locationID
+      }
+      return $0.id.interfaceNumber < $1.id.interfaceNumber
+    }
   }
 }

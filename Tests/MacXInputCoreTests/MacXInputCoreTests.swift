@@ -716,3 +716,88 @@ struct BottleHealthCheckerTests {
     #expect(reports.first?.status == .healthy)
   }
 }
+
+@Suite("ControllerSettings & PlayerSlotAllocator Extended Tests")
+struct PlayerSlotAndPersistenceTests {
+  @Test("Persists enabledStates and preferredPlayerSlots with legacy JSON compatibility")
+  func persistsEnabledAndPreferredSlot() throws {
+    // Legacy JSON without new keys must still decode cleanly
+    let legacyJSON = Data(#"{"defaultOutputMode":"keyboard","outputModes":{"3507:000B:if=0":"crossoverXInput"}}"#.utf8)
+    let legacy = try JSONDecoder().decode(ControllerSettings.self, from: legacyJSON)
+    #expect(legacy.isEnabled(forPersistenceKey: "3507:000B:if=0") == true)
+    #expect(legacy.preferredPlayerSlot(forPersistenceKey: "3507:000B:if=0") == nil)
+
+    // Roundtrip with enabledStates and preferredPlayerSlots + boundary sanitization
+    let tmpURL = FileManager.default.temporaryDirectory
+      .appendingPathComponent("macxinput-settings-test-\(UUID().uuidString).json")
+    defer { try? FileManager.default.removeItem(at: tmpURL) }
+
+    var settings = ControllerSettings()
+    settings.setOutputMode(.crossoverXInput, forPersistenceKey: "38D2:1013:if=3")
+    settings.setEnabled(false, forPersistenceKey: "38D2:1013:if=3")
+    settings.setPreferredPlayerSlot(0, forPersistenceKey: "38D2:1013:if=3")
+    settings.setPreferredPlayerSlot(3, forPersistenceKey: "3507:000B:if=0")
+    // Out-of-range boundaries must clear to Auto (nil)
+    settings.setPreferredPlayerSlot(-1, forPersistenceKey: "bad-low")
+    settings.setPreferredPlayerSlot(4, forPersistenceKey: "bad-high")
+    try settings.save(to: tmpURL)
+
+    let loaded = try ControllerSettings.load(from: tmpURL)
+    #expect(loaded.isEnabled(forPersistenceKey: "38D2:1013:if=3") == false)
+    #expect(loaded.isEnabled(forPersistenceKey: "3507:000B:if=0") == true)
+    #expect(loaded.preferredPlayerSlot(forPersistenceKey: "38D2:1013:if=3") == 0)
+    #expect(loaded.preferredPlayerSlot(forPersistenceKey: "3507:000B:if=0") == 3)
+    #expect(loaded.preferredPlayerSlot(forPersistenceKey: "bad-low") == nil)
+    #expect(loaded.preferredPlayerSlot(forPersistenceKey: "bad-high") == nil)
+  }
+
+  @Test("PlayerSlotAllocator supports disabled release, swap, push-to-free, and eviction when full")
+  func slotAllocatorPreferredAndDisabled() {
+    var allocator = PlayerSlotAllocator()
+    let c0 = ControllerID(locationID: 1, interfaceNumber: 0)
+    let c1 = ControllerID(locationID: 2, interfaceNumber: 3)
+    let c2 = ControllerID(locationID: 3, interfaceNumber: 0)
+    let c3 = ControllerID(locationID: 4, interfaceNumber: 0)
+    let c4 = ControllerID(locationID: 5, interfaceNumber: 0)
+
+    // Auto assigns 0 then 1
+    #expect(allocator.assign(c0, mode: .crossoverXInput, enabled: true, preferredSlot: nil) == (0, nil))
+    #expect(allocator.assign(c1, mode: .crossoverXInput, enabled: true, preferredSlot: nil) == (1, nil))
+
+    // c1 requests P1 (slot 0) -> swaps with c0
+    let swapResult = allocator.assign(c1, mode: .crossoverXInput, enabled: true, preferredSlot: 0)
+    #expect(swapResult.slot == 0)
+    #expect(swapResult.displacedID == c0)
+    #expect(allocator.assignedSlot(for: c1) == 0)
+    #expect(allocator.assignedSlot(for: c0) == 1)
+
+    // Disabling c1 releases slot 0 immediately
+    let disableResult = allocator.assign(c1, mode: .crossoverXInput, enabled: false, preferredSlot: 0)
+    #expect(disableResult.slot == nil)
+    #expect(allocator.assignedSlot(for: c1) == nil)
+    #expect(allocator.assignedSlot(for: c0) == 1)
+
+    // New controller c2 takes free slot 0
+    #expect(allocator.assign(c2, mode: .crossoverXInput, enabled: true, preferredSlot: 0) == (0, nil))
+
+    // c3 (no previous slot) requests slot 0 -> pushes c2 to lowest free slot (2)
+    let pushResult = allocator.assign(c3, mode: .crossoverXInput, enabled: true, preferredSlot: 0)
+    #expect(pushResult.slot == 0)
+    #expect(pushResult.displacedID == c2)
+    #expect(allocator.assignedSlot(for: c3) == 0)
+    #expect(allocator.assignedSlot(for: c2) == 2)
+
+    // Fill remaining slot 3 with c1
+    #expect(allocator.assign(c1, mode: .crossoverXInput, enabled: true, preferredSlot: nil) == (3, nil))
+
+    // All 4 slots full: Auto for c4 returns nil
+    #expect(allocator.assign(c4, mode: .crossoverXInput, enabled: true, preferredSlot: nil) == (nil, nil))
+
+    // Preferred slot 0 for c4 when full evicts c3
+    let evictResult = allocator.assign(c4, mode: .crossoverXInput, enabled: true, preferredSlot: 0)
+    #expect(evictResult.slot == 0)
+    #expect(evictResult.displacedID == c3)
+    #expect(allocator.assignedSlot(for: c4) == 0)
+    #expect(allocator.assignedSlot(for: c3) == nil)
+  }
+}
