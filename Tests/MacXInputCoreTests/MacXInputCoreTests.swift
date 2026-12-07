@@ -801,3 +801,195 @@ struct PlayerSlotAndPersistenceTests {
     #expect(allocator.assignedSlot(for: c3) == nil)
   }
 }
+
+
+@Suite("Shared Memory Routing ABI Tests")
+struct SharedMemoryRoutingABITests {
+  private func makeBridge() throws -> (SharedMemoryBridge, String) {
+    let path = "/tmp/macxinput-test-\(UUID().uuidString).shm"
+    return (try SharedMemoryBridge(path: path), path)
+  }
+
+  private func writeRawUInt32(_ value: UInt32, at offset: UInt64, path: String) throws {
+    guard let handle = FileHandle(forWritingAtPath: path) else {
+      throw POSIXError(.EIO)
+    }
+    defer { try? handle.close() }
+    var littleEndian = value.littleEndian
+    let data = withUnsafeBytes(of: &littleEndian) { Data($0) }
+    handle.seek(toFileOffset: offset)
+    handle.write(data)
+    try handle.synchronize()
+  }
+
+  @Test("Flags and all route specs round-trip within the version-1 layout")
+  func flagsAndRouteSpecsRoundTrip() throws {
+    let (bridge, path) = try makeBridge()
+    defer { unlink(path) }
+
+    bridge.flags = SharedMemoryLayout.winePriorityFlag
+    #expect(bridge.readFlags() == SharedMemoryLayout.winePriorityFlag)
+    bridge.setFlags(0)
+    #expect(bridge.flags == 0)
+
+    let routes: [SharedSlotRouteSpec] = [.auto, .none, .shm(3), .wine(2)]
+    for (slot, route) in routes.enumerated() {
+      bridge.setRouteSpec(route, for: slot)
+      #expect(bridge.routeSpec(for: slot) == route)
+    }
+
+    let attributes = try FileManager.default.attributesOfItem(atPath: path)
+    let permissions = (attributes[.posixPermissions] as? NSNumber)?.intValue ?? 0
+    #expect(permissions & 0o777 == 0o666)
+  }
+
+  @Test("Controller writes preserve route specs and DLL-owned Wine feedback")
+  func stateWritesPreserveRoutingAndWineFeedback() throws {
+    let (bridge, path) = try makeBridge()
+    defer { unlink(path) }
+
+    bridge.setRouteSpec(.wine(1), for: 0)
+    bridge.setRouteSpec(.shm(2), for: 1)
+    try writeRawUInt32(0b1010, at: UInt64(SharedMemoryLayout.wineConnectedMaskOffset), path: path)
+    try writeRawUInt32(37, at: UInt64(SharedMemoryLayout.wineHeartbeatOffset), path: path)
+
+    bridge.write(slot: 0, state: XInputState(buttons: [.a]), connected: true)
+    bridge.write(slot: 1, state: XInputState(buttons: [.b]), connected: true)
+
+    let feedback = bridge.wineFeedback()
+    #expect(feedback.connectedMask == 0b1010)
+    #expect(feedback.heartbeat == 37)
+    #expect(feedback.isConnected(wineSlot: 1))
+    #expect(!feedback.isConnected(wineSlot: 0))
+    #expect(feedback.isConnected(wineSlot: 3))
+    #expect(!feedback.isConnected(wineSlot: -1))
+    #expect(!feedback.isConnected(wineSlot: 4))
+    #expect(bridge.routeSpec(for: 0) == .wine(1))
+    #expect(bridge.routeSpec(for: 1) == .shm(2))
+  }
+
+  @Test("Route APIs safely ignore out-of-range player slots")
+  func routeSlotBoundaries() throws {
+    let (bridge, path) = try makeBridge()
+    defer { unlink(path) }
+
+    bridge.setRouteSpec(.none, for: -1)
+    bridge.setRouteSpec(.wine(0), for: 4)
+    #expect(bridge.routeSpec(for: -1) == nil)
+    #expect(bridge.routeSpec(for: 4) == nil)
+  }
+}
+
+@Suite("Player Slot Route Settings & Swap Tests")
+struct PlayerSlotRouteSettingsTests {
+  private let keyA = "045E:028E:if=0:sn=A"
+  private let keyB = "045E:028E:if=0:sn=B"
+
+  @Test("Slot priority and string-keyed player routes round-trip through JSON")
+  func routeSettingsJSONRoundTrip() throws {
+    var settings = ControllerSettings(slotPriority: .wineNativeFirst)
+    settings.setPlayerSlotRoute(.macXInput(persistenceKey: keyA), forPlayerSlot: 0)
+    settings.setPlayerSlotRoute(.wineNative(3), forPlayerSlot: 1)
+    settings.setPlayerSlotRoute(.none, forPlayerSlot: 2)
+    settings.setPlayerSlotRoute(.auto, forPlayerSlot: 3)
+
+    let data = try JSONEncoder().encode(settings)
+    let object = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    let routes = try #require(object["playerSlotRoutes"] as? [String: Any])
+    #expect(Set(routes.keys) == ["0", "1", "2"])
+    #expect(object["slotPriority"] as? String == "wineNativeFirst")
+
+    let decoded = try JSONDecoder().decode(ControllerSettings.self, from: data)
+    #expect(decoded == settings)
+    #expect(decoded.slotPriority == .wineNativeFirst)
+    #expect(decoded.playerSlotRoute(forPlayerSlot: 0) == .macXInput(persistenceKey: keyA))
+    #expect(decoded.playerSlotRoute(forPlayerSlot: 1) == .wineNative(3))
+    #expect(decoded.playerSlotRoute(forPlayerSlot: 2) == .none)
+    #expect(decoded.playerSlotRoute(forPlayerSlot: 3) == .auto)
+  }
+
+  @Test("Legacy empty JSON and preferences retain safe defaults and migrate")
+  func legacySettingsRemainCompatible() throws {
+    let empty = try JSONDecoder().decode(ControllerSettings.self, from: Data("{}".utf8))
+    #expect(empty.slotPriority == .macXInputFirst)
+    #expect(empty.playerSlotRoutes.isEmpty)
+    #expect(empty.preferredPlayerSlots.isEmpty)
+
+    var legacy = try JSONDecoder().decode(
+      ControllerSettings.self,
+      from: Data(#"{"preferredPlayerSlots":{"045E:028E:if=0:sn=B":1,"045E:028E:if=0:sn=A":0}}"#.utf8)
+    )
+    #expect(legacy.playerSlotRoutes.isEmpty)
+    legacy.migrateLegacyPreferredPlayerSlots()
+    #expect(legacy.playerSlotRoute(forPlayerSlot: 0) == .macXInput(persistenceKey: keyA))
+    #expect(legacy.playerSlotRoute(forPlayerSlot: 1) == .macXInput(persistenceKey: keyB))
+  }
+
+  @Test("Out-of-range player and Wine slots are sanitized on decode and assignment")
+  func routeSettingsSanitizeBoundaries() throws {
+    let json = #"""
+    {
+      "playerSlotRoutes": {
+        "0": {"type":"wineNative","wineSlot":4},
+        "1": {"type":"wineNative","wineSlot":-1},
+        "2": {"type":"wineNative","wineSlot":2},
+        "4": {"type":"wineNative","wineSlot":0},
+        "-1": {"type":"none"}
+      }
+    }
+    """#
+    let decoded = try JSONDecoder().decode(ControllerSettings.self, from: Data(json.utf8))
+    #expect(decoded.playerSlotRoutes == [2: .wineNative(2)])
+    #expect(decoded.playerSlotRoute(forPlayerSlot: -1) == .auto)
+    #expect(decoded.playerSlotRoute(forPlayerSlot: 4) == .auto)
+
+    var settings = ControllerSettings()
+    for wineSlot in 0..<SharedMemoryLayout.maxSlots {
+      settings.setPlayerSlotRoute(.wineNative(wineSlot), forPlayerSlot: wineSlot)
+      #expect(settings.playerSlotRoute(forPlayerSlot: wineSlot) == .wineNative(wineSlot))
+    }
+    settings.setPlayerSlotRoute(.wineNative(4), forPlayerSlot: 0)
+    settings.setPlayerSlotRoute(.wineNative(-1), forPlayerSlot: 1)
+    settings.setPlayerSlotRoute(.none, forPlayerSlot: -1)
+    settings.setPlayerSlotRoute(.none, forPlayerSlot: 4)
+    #expect(settings.playerSlotRoutes == [2: .wineNative(2), 3: .wineNative(3)])
+  }
+
+  @Test("Mac and Wine assignments swap sources and clear preferred-slot conflicts")
+  func routeAssignmentSwapAndConflictResolution() {
+    var settings = ControllerSettings()
+    settings.setPreferredPlayerSlot(0, forPersistenceKey: keyA)
+    settings.setPreferredPlayerSlot(1, forPersistenceKey: keyB)
+    #expect(settings.playerSlotRoute(forPlayerSlot: 0) == .macXInput(persistenceKey: keyA))
+    #expect(settings.playerSlotRoute(forPlayerSlot: 1) == .macXInput(persistenceKey: keyB))
+
+    // Moving B onto A's slot swaps the two controller routes and preferences.
+    settings.setPreferredPlayerSlot(0, forPersistenceKey: keyB)
+    #expect(settings.playerSlotRoute(forPlayerSlot: 0) == .macXInput(persistenceKey: keyB))
+    #expect(settings.playerSlotRoute(forPlayerSlot: 1) == .macXInput(persistenceKey: keyA))
+    #expect(settings.preferredPlayerSlot(forPersistenceKey: keyA) == 1)
+    #expect(settings.preferredPlayerSlot(forPersistenceKey: keyB) == 0)
+
+    // A Wine assignment evicts B and clears B's legacy preference.
+    settings.setPlayerSlotRoute(.wineNative(2), forPlayerSlot: 0)
+    #expect(settings.preferredPlayerSlot(forPersistenceKey: keyB) == nil)
+    #expect(settings.preferredPlayerSlot(forPersistenceKey: keyA) == 1)
+
+    // Moving Wine 2 to P3 clears its old Auto slot rather than duplicating the source.
+    settings.setPlayerSlotRoute(.wineNative(2), forPlayerSlot: 2)
+    #expect(settings.playerSlotRoute(forPlayerSlot: 0) == .auto)
+    #expect(settings.playerSlotRoute(forPlayerSlot: 2) == .wineNative(2))
+
+    // Moving A onto Wine 2 swaps unlike source kinds and updates A's preference.
+    settings.setPlayerSlotRoute(.macXInput(persistenceKey: keyA), forPlayerSlot: 2)
+    #expect(settings.playerSlotRoute(forPlayerSlot: 1) == .wineNative(2))
+    #expect(settings.playerSlotRoute(forPlayerSlot: 2) == .macXInput(persistenceKey: keyA))
+    #expect(settings.preferredPlayerSlot(forPersistenceKey: keyA) == 2)
+
+    settings.setPlayerSlotRoute(.none, forPlayerSlot: 2)
+    #expect(settings.preferredPlayerSlot(forPersistenceKey: keyA) == nil)
+    settings.setPlayerSlotRoute(.auto, forPlayerSlot: 1)
+    #expect(settings.playerSlotRoutes == [2: .none])
+    #expect(settings.preferredPlayerSlots.isEmpty)
+  }
+}

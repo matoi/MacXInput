@@ -4,12 +4,21 @@ import Foundation
 import MacXInputCore
 import MacXInputUSB
 
+private struct PlayerSlotRouteSelection {
+  let playerSlot: Int
+  let route: PlayerSlotRoute
+}
+
 @MainActor
 final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   private var statusItem: NSStatusItem!
   private var manager: XUSBControllerManager!
+  private let nativeControllerMonitor = NativeControllerMonitor()
   private var latestSnapshots: [ManagedControllerSnapshot] = []
   private var globalEnabled: Bool = true
+  private var latestWineFeedback = WineFeedbackSnapshot()
+  private var lastWineHeartbeatChange: Date?
+  private var wineFeedbackTimer: Timer?
   private var bottleHealthReports: [BottleHealthReport] = []
   private var lastBottleHealthCheck: Date?
   private let bottleHealthCheckInterval: TimeInterval = 10
@@ -30,7 +39,11 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     menu.delegate = self
     statusItem.menu = menu
 
-    manager = XUSBControllerManager(profile: profile, settings: settings) {
+    manager = XUSBControllerManager(
+      profile: profile,
+      settings: settings,
+      keepSharedMemoryAlive: true
+    ) {
       [weak self] snapshots, enabled in
       Task { @MainActor [weak self] in
         guard let self else { return }
@@ -40,15 +53,19 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
       }
     }
     manager.start()
+    refreshWineFeedback()
+    startWineFeedbackMonitoring()
     refreshBottleHealth(force: true)
     updateStatusIcon()
   }
 
   func applicationWillTerminate(_ notification: Notification) {
+    wineFeedbackTimer?.invalidate()
     manager?.stop()
   }
 
   func menuNeedsUpdate(_ menu: NSMenu) {
+    refreshWineFeedback()
     refreshBottleHealth()
     updateStatusIcon()
     menu.removeAllItems()
@@ -122,6 +139,8 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
       }
     }
 
+    menu.addItem(.separator())
+    addPlayerSlotSection(to: menu)
     menu.addItem(.separator())
 
     let connectedSnapshots = latestSnapshots.filter { $0.errorMessage == nil }
@@ -252,6 +271,167 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     return submenu
   }
 
+  private func addPlayerSlotSection(to menu: NSMenu) {
+    let sectionTitle = NSMenuItem(title: "XInput Player Slots", action: nil, keyEquivalent: "")
+    sectionTitle.isEnabled = false
+    menu.addItem(sectionTitle)
+
+    for playerSlot in 0..<SharedMemoryLayout.maxSlots {
+      let route = manager?.playerSlotRoute(for: playerSlot) ?? .auto
+      let item = NSMenuItem(
+        title: playerSlotTitle(playerSlot: playerSlot, route: route),
+        action: nil,
+        keyEquivalent: ""
+      )
+      item.submenu = makePlayerSlotMenu(playerSlot: playerSlot, selectedRoute: route)
+      menu.addItem(item)
+    }
+
+    let priorityItem = NSMenuItem(title: "Auto Slot Priority", action: nil, keyEquivalent: "")
+    let priorityMenu = NSMenu()
+    let priorities: [(title: String, priority: SlotPriority, tag: Int)] = [
+      ("MacXInput First", .macXInputFirst, 0),
+      ("Wine Native First", .wineNativeFirst, 1),
+    ]
+    for choice in priorities {
+      let item = NSMenuItem(
+        title: choice.title,
+        action: #selector(selectSlotPriority(_:)),
+        keyEquivalent: ""
+      )
+      item.target = self
+      item.tag = choice.tag
+      item.state = manager?.slotPriority == choice.priority ? .on : .off
+      priorityMenu.addItem(item)
+    }
+    priorityItem.submenu = priorityMenu
+    menu.addItem(priorityItem)
+
+    if wineHeartbeatIsActive {
+      let activeSlots = (0..<SharedMemoryLayout.maxSlots)
+        .filter { latestWineFeedback.isConnected(wineSlot: $0) }
+        .map { "Slot \($0 + 1)" }
+      let title = activeSlots.isEmpty
+        ? "Wine Native: Probing (no connected slots)"
+        : "Wine Native Active: \(activeSlots.joined(separator: ", "))"
+      let wineItem = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+      wineItem.isEnabled = false
+      menu.addItem(wineItem)
+    }
+
+    for controller in nativeControllerMonitor.controllers() {
+      let nativeItem = NSMenuItem(
+        title: "macOS Native: \(controller.displayName)",
+        action: nil,
+        keyEquivalent: ""
+      )
+      nativeItem.isEnabled = false
+      menu.addItem(nativeItem)
+    }
+  }
+
+  private func playerSlotTitle(playerSlot: Int, route: PlayerSlotRoute) -> String {
+    let prefix = "P\(playerSlot + 1):"
+    switch route {
+    case .auto:
+      return "\(prefix) Auto"
+    case .none:
+      return "\(prefix) Disabled"
+    case .wineNative(let wineSlot):
+      let connection = latestWineFeedback.isConnected(wineSlot: wineSlot) ? " (Connected)" : ""
+      return "\(prefix) [Wine Native] Slot \(wineSlot + 1)\(connection)"
+    case .macXInput(let persistenceKey):
+      if let snapshot = latestSnapshots.first(where: {
+        $0.persistenceKey == persistenceKey && $0.errorMessage == nil
+      }) {
+        return "\(prefix) [MacXInput] \(snapshot.vendorName) \(snapshot.productName)"
+      }
+      return "\(prefix) [MacXInput] \(persistenceKey) (Not Connected)"
+    }
+  }
+
+  private func makePlayerSlotMenu(playerSlot: Int, selectedRoute: PlayerSlotRoute) -> NSMenu {
+    let submenu = NSMenu()
+
+    let autoItem = NSMenuItem(
+      title: "Auto",
+      action: #selector(selectPlayerSlotRoute(_:)),
+      keyEquivalent: ""
+    )
+    autoItem.target = self
+    autoItem.representedObject = PlayerSlotRouteSelection(playerSlot: playerSlot, route: .auto)
+    autoItem.state = selectedRoute == .auto ? .on : .off
+    submenu.addItem(autoItem)
+    submenu.addItem(.separator())
+
+    for snapshot in latestSnapshots where snapshot.errorMessage == nil {
+      let route = PlayerSlotRoute.macXInput(persistenceKey: snapshot.persistenceKey)
+      let item = NSMenuItem(
+        title: "[MacXInput] \(snapshot.vendorName) \(snapshot.productName) (if=\(snapshot.interfaceNumber))",
+        action: #selector(selectPlayerSlotRoute(_:)),
+        keyEquivalent: ""
+      )
+      item.target = self
+      item.representedObject = PlayerSlotRouteSelection(playerSlot: playerSlot, route: route)
+      item.state = selectedRoute == route ? .on : .off
+      submenu.addItem(item)
+    }
+    if !latestSnapshots.isEmpty {
+      submenu.addItem(.separator())
+    }
+
+    for wineSlot in 0..<SharedMemoryLayout.maxSlots {
+      let route = PlayerSlotRoute.wineNative(wineSlot)
+      let connection = latestWineFeedback.isConnected(wineSlot: wineSlot) ? " (Connected)" : ""
+      let item = NSMenuItem(
+        title: "Wine Native Slot \(wineSlot + 1)\(connection)",
+        action: #selector(selectPlayerSlotRoute(_:)),
+        keyEquivalent: ""
+      )
+      item.target = self
+      item.representedObject = PlayerSlotRouteSelection(playerSlot: playerSlot, route: route)
+      item.state = selectedRoute == route ? .on : .off
+      submenu.addItem(item)
+    }
+
+    submenu.addItem(.separator())
+    let noneItem = NSMenuItem(
+      title: "None (Disabled)",
+      action: #selector(selectPlayerSlotRoute(_:)),
+      keyEquivalent: ""
+    )
+    noneItem.target = self
+    noneItem.representedObject = PlayerSlotRouteSelection(playerSlot: playerSlot, route: .none)
+    noneItem.state = selectedRoute == .none ? .on : .off
+    submenu.addItem(noneItem)
+    return submenu
+  }
+
+  private var wineHeartbeatIsActive: Bool {
+    guard latestWineFeedback.heartbeat != 0,
+          let lastWineHeartbeatChange else { return false }
+    return Date().timeIntervalSince(lastWineHeartbeatChange) < 3
+  }
+
+  private func refreshWineFeedback() {
+    guard let manager else { return }
+    let feedback = manager.wineFeedback()
+    if feedback.heartbeat != latestWineFeedback.heartbeat {
+      lastWineHeartbeatChange = Date()
+    }
+    latestWineFeedback = feedback
+  }
+
+  private func startWineFeedbackMonitoring() {
+    let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+      Task { @MainActor [weak self] in
+        self?.refreshWineFeedback()
+      }
+    }
+    wineFeedbackTimer = timer
+    RunLoop.main.add(timer, forMode: .common)
+  }
+
   private func updateStatusIcon() {
     guard let button = statusItem?.button else { return }
     let hasBottleIssues = bottleHealthReports.contains { $0.isInstalled && !$0.isHealthy }
@@ -300,6 +480,15 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     guard let id = sender.representedObject as? ControllerID else { return }
     let preferredSlot: Int? = sender.tag >= 0 ? sender.tag : nil
     manager.setPreferredPlayerSlot(preferredSlot, for: id)
+  }
+
+  @objc private func selectPlayerSlotRoute(_ sender: NSMenuItem) {
+    guard let selection = sender.representedObject as? PlayerSlotRouteSelection else { return }
+    manager.setPlayerSlotRoute(selection.route, forPlayerSlot: selection.playerSlot)
+  }
+
+  @objc private func selectSlotPriority(_ sender: NSMenuItem) {
+    manager.setSlotPriority(sender.tag == 1 ? .wineNativeFirst : .macXInputFirst)
   }
 
   @objc private func openAccessibilitySettings() {

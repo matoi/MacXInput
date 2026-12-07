@@ -1,11 +1,88 @@
 import Foundation
 
-/// Per-controller output mode selection persisted to `~/.config/macxinput/settings.json`.
+/// Source priority used to fill game-facing player slots configured as Auto.
+public enum SlotPriority: String, Codable, Sendable, Equatable {
+  case macXInputFirst
+  case wineNativeFirst
+}
+
+/// Persisted route for one game-facing XInput player slot.
+public enum PlayerSlotRoute: Codable, Equatable, Sendable {
+  case auto
+  case none
+  case macXInput(persistenceKey: String)
+  case wineNative(Int)
+
+  private enum CodingKeys: String, CodingKey {
+    case type
+    case persistenceKey
+    case wineSlot
+  }
+
+  private enum RouteType: String, Codable {
+    case auto
+    case none
+    case macXInput
+    case wineNative
+  }
+
+  public init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    switch try container.decode(RouteType.self, forKey: .type) {
+    case .auto:
+      self = .auto
+    case .none:
+      self = .none
+    case .macXInput:
+      self = .macXInput(persistenceKey: try container.decode(String.self, forKey: .persistenceKey))
+    case .wineNative:
+      self = .wineNative(try container.decode(Int.self, forKey: .wineSlot))
+    }
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    switch self {
+    case .auto:
+      try container.encode(RouteType.auto, forKey: .type)
+    case .none:
+      try container.encode(RouteType.none, forKey: .type)
+    case .macXInput(let persistenceKey):
+      try container.encode(RouteType.macXInput, forKey: .type)
+      try container.encode(persistenceKey, forKey: .persistenceKey)
+    case .wineNative(let wineSlot):
+      try container.encode(RouteType.wineNative, forKey: .type)
+      try container.encode(wineSlot, forKey: .wineSlot)
+    }
+  }
+
+  fileprivate var isUniqueSource: Bool {
+    switch self {
+    case .macXInput, .wineNative:
+      return true
+    case .auto, .none:
+      return false
+    }
+  }
+
+  fileprivate func sanitized(capacity: Int) -> PlayerSlotRoute {
+    switch self {
+    case .auto, .none:
+      return self
+    case .macXInput(let persistenceKey):
+      return persistenceKey.isEmpty ? .auto : self
+    case .wineNative(let wineSlot):
+      guard wineSlot >= 0 && wineSlot < capacity else { return .auto }
+      return self
+    }
+  }
+}
+
+/// Per-controller and player-slot settings persisted to `~/.config/macxinput/settings.json`.
 ///
-/// Modes are keyed by `XUSBDeviceInfo.persistenceKey`, which combines VID/PID, interface number,
-/// and an optional USB serial number. When multiple controllers share the same persistence key
-/// (for example identical pads without serial numbers), the on-disk value is shared while
-/// in-session overrides remain independent per `ControllerID`.
+/// Controller modes are keyed by `XUSBDeviceInfo.persistenceKey`, which combines VID/PID,
+/// interface number, and an optional USB serial number. Player routes use game-facing slots
+/// `0..3`, independently of the shared-memory source slot assigned to each connected device.
 public struct ControllerSettings: Codable, Equatable, Sendable {
   /// Fallback mode used when no per-controller entry is stored.
   public var defaultOutputMode: OutputMode
@@ -16,20 +93,34 @@ public struct ControllerSettings: Codable, Equatable, Sendable {
   /// Persisted enabled/disabled state per `XUSBDeviceInfo.persistenceKey` (default: `true`).
   public var enabledStates: [String: Bool]
 
-  /// Persisted preferred XInput player slot (`0..<4`) per `XUSBDeviceInfo.persistenceKey`.
-  /// Absence means automatic slot assignment.
+  /// Legacy per-controller preference, kept synchronized with explicit MacXInput routes.
   public var preferredPlayerSlots: [String: Int]
+
+  /// Priority used for Auto routes (default: MacXInput first).
+  public var slotPriority: SlotPriority
+
+  /// Explicit game-facing player routes. Missing entries mean Auto.
+  public var playerSlotRoutes: [Int: PlayerSlotRoute]
 
   public init(
     defaultOutputMode: OutputMode = .keyboard,
     outputModes: [String: OutputMode] = [:],
     enabledStates: [String: Bool] = [:],
-    preferredPlayerSlots: [String: Int] = [:]
+    preferredPlayerSlots: [String: Int] = [:],
+    slotPriority: SlotPriority = .macXInputFirst,
+    playerSlotRoutes: [Int: PlayerSlotRoute] = [:]
   ) {
     self.defaultOutputMode = defaultOutputMode
     self.outputModes = outputModes
     self.enabledStates = enabledStates
     self.preferredPlayerSlots = preferredPlayerSlots
+    self.slotPriority = slotPriority
+    self.playerSlotRoutes = playerSlotRoutes.reduce(into: [:]) { result, entry in
+      let route = entry.value.sanitized(capacity: SharedMemoryLayout.maxSlots)
+      if entry.key >= 0 && entry.key < SharedMemoryLayout.maxSlots && route != .auto {
+        result[entry.key] = route
+      }
+    }
   }
 
   private enum CodingKeys: String, CodingKey {
@@ -37,6 +128,8 @@ public struct ControllerSettings: Codable, Equatable, Sendable {
     case outputModes
     case enabledStates
     case preferredPlayerSlots
+    case slotPriority
+    case playerSlotRoutes
   }
 
   /// Decodes legacy or minimal JSON (`{}` / missing fields) using safe defaults.
@@ -48,8 +141,24 @@ public struct ControllerSettings: Codable, Equatable, Sendable {
       try container.decodeIfPresent([String: OutputMode].self, forKey: .outputModes) ?? [:]
     self.enabledStates =
       try container.decodeIfPresent([String: Bool].self, forKey: .enabledStates) ?? [:]
-    self.preferredPlayerSlots =
+    let decodedPreferences =
       try container.decodeIfPresent([String: Int].self, forKey: .preferredPlayerSlots) ?? [:]
+    self.preferredPlayerSlots = decodedPreferences.filter {
+      $0.value >= 0 && $0.value < SharedMemoryLayout.maxSlots
+    }
+    self.slotPriority =
+      (try? container.decode(SlotPriority.self, forKey: .slotPriority)) ?? .macXInputFirst
+
+    let stringKeyedRoutes =
+      try container.decodeIfPresent([String: PlayerSlotRoute].self, forKey: .playerSlotRoutes) ?? [:]
+    self.playerSlotRoutes = stringKeyedRoutes.reduce(into: [:]) { result, entry in
+      guard let playerSlot = Int(entry.key),
+            playerSlot >= 0 && playerSlot < SharedMemoryLayout.maxSlots else { return }
+      let route = entry.value.sanitized(capacity: SharedMemoryLayout.maxSlots)
+      if route != .auto {
+        result[playerSlot] = route
+      }
+    }
   }
 
   public func encode(to encoder: Encoder) throws {
@@ -61,6 +170,17 @@ public struct ControllerSettings: Codable, Equatable, Sendable {
     }
     if !preferredPlayerSlots.isEmpty {
       try container.encode(preferredPlayerSlots, forKey: .preferredPlayerSlots)
+    }
+    try container.encode(slotPriority, forKey: .slotPriority)
+    if !playerSlotRoutes.isEmpty {
+      let stringKeyedRoutes = playerSlotRoutes.reduce(into: [String: PlayerSlotRoute]()) { result, entry in
+        guard entry.key >= 0 && entry.key < SharedMemoryLayout.maxSlots else { return }
+        let route = entry.value.sanitized(capacity: SharedMemoryLayout.maxSlots)
+        if route != .auto {
+          result[String(entry.key)] = route
+        }
+      }
+      try container.encode(stringKeyedRoutes, forKey: .playerSlotRoutes)
     }
   }
 
@@ -101,17 +221,106 @@ public struct ControllerSettings: Codable, Equatable, Sendable {
     return slot
   }
 
-  /// Records or clears (`nil` / out-of-range) the preferred XInput slot for a persisted device key.
+  /// Sets a preferred slot through the explicit-route model, including conflict swapping.
   public mutating func setPreferredPlayerSlot(
     _ slot: Int?,
     forPersistenceKey key: String,
     capacity: Int = SharedMemoryLayout.maxSlots
   ) {
-    if let slot, slot >= 0, slot < capacity {
-      preferredPlayerSlots[key] = slot
+    migrateLegacyPreferredPlayerSlots(capacity: capacity)
+    if let slot, slot >= 0 && slot < capacity {
+      setPlayerSlotRoute(.macXInput(persistenceKey: key), forPlayerSlot: slot, capacity: capacity)
     } else {
+      let routedSlots = playerSlotRoutes.filter {
+        $0.value == .macXInput(persistenceKey: key)
+      }.map(\.key)
+      for playerSlot in routedSlots {
+        playerSlotRoutes.removeValue(forKey: playerSlot)
+      }
       preferredPlayerSlots.removeValue(forKey: key)
+      synchronizePreferredPlayerSlots(capacity: capacity)
     }
+  }
+
+  /// Returns the sanitized route for a game-facing player slot, or Auto when absent/invalid.
+  public func playerSlotRoute(
+    forPlayerSlot playerSlot: Int,
+    capacity: Int = SharedMemoryLayout.maxSlots
+  ) -> PlayerSlotRoute {
+    guard playerSlot >= 0 && playerSlot < capacity,
+          let route = playerSlotRoutes[playerSlot] else { return .auto }
+    return route.sanitized(capacity: capacity)
+  }
+
+  /// Assigns a route and keeps source assignments unique.
+  ///
+  /// Moving a MacXInput or Wine source onto a slot occupied by another source swaps the two.
+  /// Auto and None clear conflicts without creating an additional explicit source assignment.
+  public mutating func setPlayerSlotRoute(
+    _ route: PlayerSlotRoute,
+    forPlayerSlot playerSlot: Int,
+    capacity: Int = SharedMemoryLayout.maxSlots
+  ) {
+    guard playerSlot >= 0 && playerSlot < capacity else { return }
+    migrateLegacyPreferredPlayerSlots(capacity: capacity)
+
+    let newRoute = route.sanitized(capacity: capacity)
+    let previousRoute = self.playerSlotRoute(forPlayerSlot: playerSlot, capacity: capacity)
+
+    if newRoute.isUniqueSource {
+      let duplicates = playerSlotRoutes.keys.filter {
+        $0 != playerSlot && playerSlotRoutes[$0] == newRoute
+      }.sorted()
+      let previousSourceSlot = duplicates.first
+      for duplicate in duplicates {
+        playerSlotRoutes.removeValue(forKey: duplicate)
+      }
+      if let previousSourceSlot, previousRoute.isUniqueSource, previousRoute != newRoute {
+        playerSlotRoutes[previousSourceSlot] = previousRoute
+      }
+    }
+
+    if newRoute == .auto {
+      playerSlotRoutes.removeValue(forKey: playerSlot)
+    } else {
+      playerSlotRoutes[playerSlot] = newRoute
+    }
+    synchronizePreferredPlayerSlots(capacity: capacity)
+  }
+
+  /// Migrates legacy `preferredPlayerSlots` into explicit routes once, deterministically.
+  public mutating func migrateLegacyPreferredPlayerSlots(
+    capacity: Int = SharedMemoryLayout.maxSlots
+  ) {
+    playerSlotRoutes = playerSlotRoutes.reduce(into: [:]) { result, entry in
+      guard entry.key >= 0 && entry.key < capacity else { return }
+      let route = entry.value.sanitized(capacity: capacity)
+      if route != .auto {
+        result[entry.key] = route
+      }
+    }
+
+    let legacyPreferences = preferredPlayerSlots.sorted {
+      if $0.value != $1.value { return $0.value < $1.value }
+      return $0.key < $1.key
+    }
+    for (key, playerSlot) in legacyPreferences {
+      guard playerSlot >= 0 && playerSlot < capacity,
+            playerSlotRoutes[playerSlot] == nil,
+            !playerSlotRoutes.values.contains(.macXInput(persistenceKey: key)) else { continue }
+      playerSlotRoutes[playerSlot] = .macXInput(persistenceKey: key)
+    }
+    synchronizePreferredPlayerSlots(capacity: capacity)
+  }
+
+  private mutating func synchronizePreferredPlayerSlots(capacity: Int) {
+    var synchronized: [String: Int] = [:]
+    for playerSlot in playerSlotRoutes.keys.sorted() where playerSlot >= 0 && playerSlot < capacity {
+      if case .macXInput(let key) = playerSlotRoutes[playerSlot], !key.isEmpty {
+        synchronized[key] = playerSlot
+      }
+    }
+    preferredPlayerSlots = synchronized
   }
 
   /// Loads settings from disk.

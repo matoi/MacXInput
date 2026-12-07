@@ -108,6 +108,7 @@ public final class XUSBControllerManager: @unchecked Sendable {
 
   private let state: OSAllocatedUnfairLock<State>
   private let settingsURL: URL
+  private let keepSharedMemoryAlive: Bool
   private let hotplugQueue = DispatchQueue(label: "com.macxinput.hotplug", qos: .utility)
   private let onChange: @Sendable ([ManagedControllerSnapshot], Bool) -> Void
   private var notificationPort: IONotificationPortRef?
@@ -118,12 +119,16 @@ public final class XUSBControllerManager: @unchecked Sendable {
     profile: KeyboardProfile = .fightingDefault,
     settings: ControllerSettings = ControllerSettings(),
     settingsURL: URL = ControllerSettings.defaultURL,
+    keepSharedMemoryAlive: Bool = false,
     onChange: @escaping @Sendable ([ManagedControllerSnapshot], Bool) -> Void
   ) {
+    var initialSettings = settings
+    initialSettings.migrateLegacyPreferredPlayerSlots()
     self.state = OSAllocatedUnfairLock(
-      initialState: State(profile: profile, settings: settings)
+      initialState: State(profile: profile, settings: initialSettings)
     )
     self.settingsURL = settingsURL
+    self.keepSharedMemoryAlive = keepSharedMemoryAlive
     self.onChange = onChange
   }
 
@@ -138,6 +143,18 @@ public final class XUSBControllerManager: @unchecked Sendable {
   /// Default mode used for controllers without a persisted entry or session override.
   public var defaultOutputMode: OutputMode {
     state.withLock { $0.settings.defaultOutputMode }
+  }
+
+  public var slotPriority: SlotPriority {
+    state.withLock { $0.settings.slotPriority }
+  }
+
+  public func playerSlotRoute(for playerSlot: Int) -> PlayerSlotRoute {
+    state.withLock { $0.settings.playerSlotRoute(forPlayerSlot: playerSlot) }
+  }
+
+  public func wineFeedback() -> WineFeedbackSnapshot {
+    state.withLock { $0.sharedMemory?.wineFeedback() ?? WineFeedbackSnapshot() }
   }
 
   public func snapshots() -> [ManagedControllerSnapshot] {
@@ -164,6 +181,7 @@ public final class XUSBControllerManager: @unchecked Sendable {
     hotplugQueue.sync {
       guard !isStarted else { return }
       isStarted = true
+      ensureSharedMemoryBridgeIfNeeded()
 
       guard let port = IONotificationPortCreate(kIOMainPortDefault) else {
         scanAndAttach()
@@ -383,78 +401,55 @@ public final class XUSBControllerManager: @unchecked Sendable {
     }
   }
 
+  /// Selects the source priority used to fill Auto player routes.
+  public func setSlotPriority(_ priority: SlotPriority) {
+    hotplugQueue.async { [weak self] in
+      guard let self else { return }
+      let settingsToSave = self.state.withLock { current in
+        current.settings.slotPriority = priority
+        Self.synchronizeSharedMemoryRoutingLocked(&current)
+        return current.settings
+      }
+      try? settingsToSave.save(to: self.settingsURL)
+      self.notifyChange()
+    }
+  }
+
+  /// Assigns Auto, None, a MacXInput controller, or a Wine native index to P1...P4.
+  public func setPlayerSlotRoute(_ route: PlayerSlotRoute, forPlayerSlot playerSlot: Int) {
+    hotplugQueue.async { [weak self] in
+      guard let self else { return }
+      let settingsToSave = self.state.withLock { current in
+        current.settings.setPlayerSlotRoute(route, forPlayerSlot: playerSlot)
+        return current.settings
+      }
+      self.rebuildCrossoverControllers()
+      self.synchronizeSharedMemoryRouting()
+      try? settingsToSave.save(to: self.settingsURL)
+      self.notifyChange()
+    }
+  }
+
   /// Sets or clears (`nil` = Auto) the preferred XInput player slot (`0..<4`) for a controller.
-  ///
-  /// Persists the preference and immediately re-attaches affected controller(s) if the slot changes
-  /// (including any controller displaced or swapped from the requested slot).
+  /// This is the controller-centric view of `setPlayerSlotRoute(_:forPlayerSlot:)`; both stay synchronized.
   public func setPreferredPlayerSlot(_ preferredSlot: Int?, for id: ControllerID) {
     hotplugQueue.async { [weak self] in
       guard let self else { return }
-
-      let action:
-        (
-          slotsToDetach: [Slot],
-          devicesToAttach: [XUSBDeviceInfo],
-          settingsToSave: ControllerSettings?
-        ) = self.state.withLock { current in
-          let device =
-            current.slots[id]?.device ?? current.disabledDevices[id]
-            ?? current.failedDevices[id]?.device
-          guard let device else {
-            return ([], [], nil)
-          }
-
-          current.settings.setPreferredPlayerSlot(
-            preferredSlot,
-            forPersistenceKey: device.persistenceKey
-          )
-
-          var slotsToDetach: [Slot] = []
-          var devicesToAttach: [XUSBDeviceInfo] = []
-
-          if let activeSlot = current.slots[id], activeSlot.mode == .crossoverXInput {
-            let result = current.playerSlots.assign(
-              id,
-              mode: .crossoverXInput,
-              enabled: true,
-              preferredSlot: preferredSlot
-            )
-            if result.slot != activeSlot.playerSlot {
-              current.slots.removeValue(forKey: id)
-              slotsToDetach.append(activeSlot)
-              devicesToAttach.append(activeSlot.device)
-            }
-            if let displacedID = result.displacedID,
-               let displacedSlot = current.slots.removeValue(forKey: displacedID)
-            {
-              let newDisplacedSlot = current.playerSlots.assignedSlot(for: displacedID)
-              if current.settings.preferredPlayerSlot(
-                forPersistenceKey: displacedSlot.device.persistenceKey
-              ) == preferredSlot {
-                current.settings.setPreferredPlayerSlot(
-                  newDisplacedSlot,
-                  forPersistenceKey: displacedSlot.device.persistenceKey
-                )
-              }
-              slotsToDetach.append(displacedSlot)
-              devicesToAttach.append(displacedSlot.device)
-            }
-          }
-
-          return (slotsToDetach, devicesToAttach, current.settings)
-        }
-
-      for slot in action.slotsToDetach {
-        self.detach(slot)
+      let settingsToSave = self.state.withLock { current -> ControllerSettings? in
+        let device =
+          current.slots[id]?.device ?? current.disabledDevices[id]
+          ?? current.failedDevices[id]?.device
+        guard let device else { return nil }
+        current.settings.setPreferredPlayerSlot(
+          preferredSlot,
+          forPersistenceKey: device.persistenceKey
+        )
+        return current.settings
       }
-      self.releaseSharedMemoryIfUnused()
-
-      if let settings = action.settingsToSave {
-        try? settings.save(to: self.settingsURL)
-      }
-      for (index, device) in action.devicesToAttach.enumerated() {
-        self.attach(device, allowDisplace: index == 0)
-      }
+      guard let settingsToSave else { return }
+      self.rebuildCrossoverControllers()
+      self.synchronizeSharedMemoryRouting()
+      try? settingsToSave.save(to: self.settingsURL)
       self.notifyChange()
     }
   }
@@ -483,6 +478,96 @@ public final class XUSBControllerManager: @unchecked Sendable {
 
       self.scanAndAttach()
     }
+  }
+
+  private func ensureSharedMemoryBridgeIfNeeded() {
+    let needsBridge = state.withLock {
+      $0.sharedMemory == nil && (keepSharedMemoryAlive || !$0.playerSlots.usedSlots.isEmpty)
+    }
+    guard needsBridge, let bridge = try? SharedMemoryBridge() else { return }
+    state.withLock { current in
+      if current.sharedMemory == nil {
+        current.sharedMemory = bridge
+      }
+      Self.synchronizeSharedMemoryRoutingLocked(&current)
+    }
+  }
+
+  private func synchronizeSharedMemoryRouting() {
+    state.withLock { current in
+      Self.synchronizeSharedMemoryRoutingLocked(&current)
+    }
+  }
+
+  private static func synchronizeSharedMemoryRoutingLocked(_ current: inout State) {
+    guard let bridge = current.sharedMemory else { return }
+    let flags = current.settings.slotPriority == .wineNativeFirst
+      ? SharedMemoryLayout.winePriorityFlag
+      : 0
+    bridge.setFlags(flags)
+
+    var sourceSlotByPersistenceKey: [String: Int] = [:]
+    for slot in current.slots.values where slot.mode == .crossoverXInput {
+      guard let sourceSlot = slot.playerSlot else { continue }
+      let key = slot.device.persistenceKey
+      if let existing = sourceSlotByPersistenceKey[key] {
+        sourceSlotByPersistenceKey[key] = min(existing, sourceSlot)
+      } else {
+        sourceSlotByPersistenceKey[key] = sourceSlot
+      }
+    }
+
+    for playerSlot in 0..<SharedMemoryLayout.maxSlots {
+      let route = current.settings.playerSlotRoute(forPlayerSlot: playerSlot)
+      let routeSpec: SharedSlotRouteSpec
+      switch route {
+      case .auto:
+        routeSpec = .auto
+      case .none:
+        routeSpec = .none
+      case .wineNative(let wineSlot):
+        routeSpec = .wine(wineSlot)
+      case .macXInput(let persistenceKey):
+        if let sourceSlot = sourceSlotByPersistenceKey[persistenceKey] {
+          routeSpec = .shm(sourceSlot)
+        } else {
+          // Keep an explicitly selected device disabled until that device is available.
+          routeSpec = .none
+        }
+      }
+      bridge.setRouteSpec(routeSpec, for: playerSlot)
+    }
+  }
+
+  private func rebuildCrossoverControllers() {
+    let removed = state.withLock { current in
+      let targets = current.slots.values.filter { $0.mode == .crossoverXInput }
+      for slot in targets {
+        current.slots.removeValue(forKey: slot.id)
+      }
+      current.playerSlots = PlayerSlotAllocator()
+      return targets
+    }
+    for slot in removed {
+      detach(slot)
+    }
+
+    let settings = state.withLock { $0.settings }
+    let ordered = removed.sorted {
+      let left = settings.preferredPlayerSlot(forPersistenceKey: $0.device.persistenceKey)
+      let right = settings.preferredPlayerSlot(forPersistenceKey: $1.device.persistenceKey)
+      if left != right {
+        return (left ?? Int.max) < (right ?? Int.max)
+      }
+      if $0.id.locationID != $1.id.locationID {
+        return $0.id.locationID < $1.id.locationID
+      }
+      return $0.id.interfaceNumber < $1.id.interfaceNumber
+    }
+    for slot in ordered {
+      attach(slot.device)
+    }
+    releaseSharedMemoryIfUnused()
   }
 
   private func drainIterator(_ iterator: io_iterator_t) {
@@ -625,6 +710,7 @@ public final class XUSBControllerManager: @unchecked Sendable {
         current.slots[id] = slot
         current.disabledDevices.removeValue(forKey: id)
         current.failedDevices.removeValue(forKey: id)
+        Self.synchronizeSharedMemoryRoutingLocked(&current)
       }
       if let displaced = displacedSlotToReattach {
         attach(displaced.device, allowDisplace: false)
@@ -633,9 +719,10 @@ public final class XUSBControllerManager: @unchecked Sendable {
       createdOutput?.releaseAll()
       state.withLock { current in
         current.playerSlots.release(id)
-        if current.playerSlots.usedSlots.isEmpty {
+        if current.playerSlots.usedSlots.isEmpty && !self.keepSharedMemoryAlive {
           current.sharedMemory = nil
         }
+        Self.synchronizeSharedMemoryRoutingLocked(&current)
         current.failedDevices[id] = (device: device, message: "\(error)")
       }
       if let displaced = displacedSlotToReattach {
@@ -651,10 +738,15 @@ public final class XUSBControllerManager: @unchecked Sendable {
   }
 
   private func releaseSharedMemoryIfUnused() {
-    state.withLock { current in
-      if current.playerSlots.usedSlots.isEmpty {
+    let needsPersistentBridge = state.withLock { current in
+      if current.playerSlots.usedSlots.isEmpty && !keepSharedMemoryAlive {
         current.sharedMemory = nil
       }
+      Self.synchronizeSharedMemoryRoutingLocked(&current)
+      return current.sharedMemory == nil && keepSharedMemoryAlive
+    }
+    if needsPersistentBridge {
+      ensureSharedMemoryBridgeIfNeeded()
     }
   }
 

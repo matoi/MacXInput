@@ -28,6 +28,18 @@ typedef uint32_t DWORD;
 #define MXIP_MAX_SLOTS 4U
 #define MXIP_SHM_PATH  "Z:\\tmp\\macxinput.shm"
 
+#define MXIP_FLAG_WINE_PRIORITY 0x00000001U
+
+#define MXIP_ROUTE_AUTO  0U
+#define MXIP_ROUTE_NONE  1U
+#define MXIP_ROUTE_SHM   2U
+#define MXIP_ROUTE_WINE  3U
+#define MXIP_ROUTE_KIND_MASK 0xFFU
+
+#define MXIP_TARGET_NONE 0
+#define MXIP_TARGET_SHM  1
+#define MXIP_TARGET_WINE 2
+
 #ifndef ERROR_DEVICE_NOT_CONNECTED
 #define ERROR_DEVICE_NOT_CONNECTED 1167L
 #endif
@@ -40,7 +52,7 @@ typedef struct {
     uint32_t magic;
     uint32_t version;
     uint32_t maxSlots;
-    uint32_t reserved;
+    uint32_t flags;
 } SharedHeader;
 
 typedef struct {
@@ -54,8 +66,8 @@ typedef struct {
     int16_t  leftStickY;
     int16_t  rightStickX;
     int16_t  rightStickY;
-    uint32_t reserved0;
-    uint32_t reserved1;
+    uint32_t routeSpec;
+    uint32_t wineFeedback;
 } SharedSlot;
 
 typedef struct {
@@ -65,50 +77,182 @@ typedef struct {
 #pragma pack(pop)
 
 typedef struct {
-    int   useShm;
+    int   target;
     DWORD index;
 } MXSlotRoute;
 
+static MXSlotRoute make_slot_route(int target, DWORD index) {
+    MXSlotRoute route;
+    route.target = target;
+    route.index = index;
+    return route;
+}
+
+static DWORD first_unused_wine(
+    const uint8_t *usedWine,
+    DWORD slotCount,
+    uint32_t wineMask,
+    int connectedOnly
+) {
+    for (DWORD w = 0; w < slotCount; ++w) {
+        if (!usedWine[w] && (!connectedOnly || (wineMask & (1U << w)) != 0)) {
+            return w;
+        }
+    }
+    return slotCount;
+}
+
+static DWORD first_unused_connected_shm(
+    const uint32_t *connected,
+    const uint8_t *usedShm,
+    DWORD slotCount
+) {
+    for (DWORD s = 0; s < slotCount; ++s) {
+        if (connected[s] != 0 && !usedShm[s]) {
+            return s;
+        }
+    }
+    return slotCount;
+}
+
 /*
- * Pure slot-routing decision shared by every XInput entry point.
- *
- * - connected == NULL means MacXInput shared memory is unavailable, so the
- *   caller's index is passed through unchanged.
- * - A MacXInput-owned slot keeps its own index.
- * - A foreign slot is compacted by counting earlier non-MacXInput slots.
- *
- * Keeping this helper free of Win32 state makes it trivial to audit and to
- * exercise from a host-compiled unit test (MXIP_HOST_TEST).
+ * Pure deterministic slot-routing decision shared by every XInput entry point.
+ * Explicit routes are reserved first, then AUTO routes are filled in player
+ * order. The four-source arrays make every assignment unique without depending
+ * on Win32 state, which also keeps this helper host-testable.
  */
+static MXSlotRoute resolve_slot_route_ex(
+    DWORD dwUserIndex,
+    const uint32_t *connected,
+    const uint32_t *routeSpecs,
+    DWORD slotCount,
+    uint32_t flags,
+    uint32_t wineMask
+) {
+    MXSlotRoute routes[MXIP_MAX_SLOTS];
+    uint8_t usedShm[MXIP_MAX_SLOTS] = {0, 0, 0, 0};
+    uint8_t usedWine[MXIP_MAX_SLOTS] = {0, 0, 0, 0};
+    DWORD count = slotCount < MXIP_MAX_SLOTS ? slotCount : MXIP_MAX_SLOTS;
+
+    if (connected == NULL) {
+        return make_slot_route(MXIP_TARGET_WINE, dwUserIndex);
+    }
+    if (dwUserIndex >= slotCount || dwUserIndex >= count) {
+        return make_slot_route(MXIP_TARGET_NONE, dwUserIndex);
+    }
+
+    for (DWORD p = 0; p < count; ++p) {
+        routes[p] = make_slot_route(MXIP_TARGET_NONE, p);
+    }
+
+    /* Pass 1: reserve every explicit source before assigning any AUTO slot. */
+    if (routeSpecs != NULL) {
+        for (DWORD p = 0; p < count; ++p) {
+            uint32_t spec = routeSpecs[p];
+            uint32_t kind = spec & MXIP_ROUTE_KIND_MASK;
+            DWORD source = spec >> 8;
+            if (kind == MXIP_ROUTE_AUTO) {
+                continue;
+            }
+            if (kind == MXIP_ROUTE_SHM && source < count) {
+                routes[p] = make_slot_route(MXIP_TARGET_SHM, source);
+                usedShm[source] = 1;
+            } else if (kind == MXIP_ROUTE_WINE && source < count) {
+                routes[p] = make_slot_route(MXIP_TARGET_WINE, source);
+                usedWine[source] = 1;
+            }
+        }
+    }
+
+    /* Pass 2: fill AUTO slots according to the selected source priority. */
+    if ((flags & MXIP_FLAG_WINE_PRIORITY) == 0) {
+        for (DWORD p = 0; p < count; ++p) {
+            if (routes[p].target == MXIP_TARGET_NONE &&
+                (routeSpecs == NULL || routeSpecs[p] == MXIP_ROUTE_AUTO) &&
+                connected[p] != 0 && !usedShm[p]) {
+                routes[p] = make_slot_route(MXIP_TARGET_SHM, p);
+                usedShm[p] = 1;
+            }
+        }
+        for (DWORD p = 0; p < count; ++p) {
+            if (routes[p].target != MXIP_TARGET_NONE ||
+                (routeSpecs != NULL && routeSpecs[p] != MXIP_ROUTE_AUTO)) {
+                continue;
+            }
+            DWORD s = first_unused_connected_shm(connected, usedShm, count);
+            if (s < count) {
+                routes[p] = make_slot_route(MXIP_TARGET_SHM, s);
+                usedShm[s] = 1;
+            }
+        }
+        for (DWORD p = 0; p < count; ++p) {
+            if (routes[p].target != MXIP_TARGET_NONE ||
+                (routeSpecs != NULL && routeSpecs[p] != MXIP_ROUTE_AUTO)) {
+                continue;
+            }
+            DWORD w = first_unused_wine(usedWine, count, wineMask, 1);
+            if (w < count) {
+                routes[p] = make_slot_route(MXIP_TARGET_WINE, w);
+                usedWine[w] = 1;
+            }
+        }
+        for (DWORD p = 0; p < count; ++p) {
+            if (routes[p].target != MXIP_TARGET_NONE ||
+                (routeSpecs != NULL && routeSpecs[p] != MXIP_ROUTE_AUTO)) {
+                continue;
+            }
+            DWORD w = first_unused_wine(usedWine, count, wineMask, 0);
+            if (w < count) {
+                routes[p] = make_slot_route(MXIP_TARGET_WINE, w);
+                usedWine[w] = 1;
+            }
+        }
+    } else {
+        for (DWORD p = 0; p < count; ++p) {
+            if (routes[p].target != MXIP_TARGET_NONE ||
+                (routeSpecs != NULL && routeSpecs[p] != MXIP_ROUTE_AUTO)) {
+                continue;
+            }
+            DWORD w = first_unused_wine(usedWine, count, wineMask, 1);
+            if (w < count) {
+                routes[p] = make_slot_route(MXIP_TARGET_WINE, w);
+                usedWine[w] = 1;
+            }
+        }
+        for (DWORD p = 0; p < count; ++p) {
+            if (routes[p].target != MXIP_TARGET_NONE ||
+                (routeSpecs != NULL && routeSpecs[p] != MXIP_ROUTE_AUTO)) {
+                continue;
+            }
+            DWORD s = first_unused_connected_shm(connected, usedShm, count);
+            if (s < count) {
+                routes[p] = make_slot_route(MXIP_TARGET_SHM, s);
+                usedShm[s] = 1;
+            }
+        }
+        for (DWORD p = 0; p < count; ++p) {
+            if (routes[p].target != MXIP_TARGET_NONE ||
+                (routeSpecs != NULL && routeSpecs[p] != MXIP_ROUTE_AUTO)) {
+                continue;
+            }
+            DWORD w = first_unused_wine(usedWine, count, wineMask, 0);
+            if (w < count) {
+                routes[p] = make_slot_route(MXIP_TARGET_WINE, w);
+                usedWine[w] = 1;
+            }
+        }
+    }
+
+    return routes[dwUserIndex];
+}
+
+/* Legacy AUTO routing is the new resolver with no explicit metadata. */
 static MXSlotRoute resolve_slot_route(
     DWORD dwUserIndex,
     const uint32_t *connected,
     DWORD slotCount
 ) {
-    MXSlotRoute route;
-    route.useShm = 0;
-    route.index = dwUserIndex;
-
-    if (connected == NULL) {
-        return route;
-    }
-    if (dwUserIndex >= slotCount) {
-        return route;
-    }
-    if (connected[dwUserIndex] != 0) {
-        route.useShm = 1;
-        route.index = dwUserIndex;
-        return route;
-    }
-
-    DWORD fallbackIndex = 0;
-    for (DWORD i = 0; i < dwUserIndex; ++i) {
-        if (connected[i] == 0) {
-            ++fallbackIndex;
-        }
-    }
-    route.index = fallbackIndex;
-    return route;
+    return resolve_slot_route_ex(dwUserIndex, connected, NULL, slotCount, 0, 0);
 }
 
 #ifndef MXIP_HOST_TEST
@@ -189,6 +333,56 @@ static HMODULE            g_fallbackModule = NULL;
 static MXFallbackApi      g_fallback;
 /* 0 = uninitialized, 1 = loading in progress, 2 = ready */
 static volatile LONG      g_fallbackState = 0;
+static BOOL               g_shmWritable = FALSE;
+static volatile uint32_t  g_wineConnectedMask = 0;
+static ULONGLONG          g_lastWineProbe = 0;
+static BOOL               g_wineProbePerformed = FALSE;
+static volatile LONG      g_wineProbeInProgress = 0;
+
+static BOOL try_map_shared_memory(BOOL writable) {
+    DWORD access = GENERIC_READ | (writable ? GENERIC_WRITE : 0);
+    DWORD protection = writable ? PAGE_READWRITE : PAGE_READONLY;
+    DWORD mapAccess = FILE_MAP_READ | (writable ? FILE_MAP_WRITE : 0);
+    HANDLE f = CreateFileA(
+        MXIP_SHM_PATH,
+        access,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        NULL
+    );
+    if (f == INVALID_HANDLE_VALUE) {
+        return FALSE;
+    }
+
+    HANDLE m = CreateFileMappingA(f, NULL, protection, 0, sizeof(SharedMemoryBlock), NULL);
+    if (m == NULL) {
+        CloseHandle(f);
+        return FALSE;
+    }
+
+    SharedMemoryBlock *view = (SharedMemoryBlock *)MapViewOfFile(
+        m, mapAccess, 0, 0, sizeof(SharedMemoryBlock)
+    );
+    if (view == NULL) {
+        CloseHandle(m);
+        CloseHandle(f);
+        return FALSE;
+    }
+    if (view->header.magic != MXIP_MAGIC || view->header.version != MXIP_VERSION) {
+        UnmapViewOfFile(view);
+        CloseHandle(m);
+        CloseHandle(f);
+        return FALSE;
+    }
+
+    g_file = f;
+    g_mapping = m;
+    g_shm = view;
+    g_shmWritable = writable;
+    return TRUE;
+}
 
 static void ensure_mapped(void) {
     if (g_shm != NULL) {
@@ -208,38 +402,9 @@ static void ensure_mapped(void) {
         g_mapAttempted = TRUE;
         g_lastMapAttempt = now;
 
-        HANDLE f = CreateFileA(
-            MXIP_SHM_PATH,
-            GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            NULL,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            NULL
-        );
-        if (f != INVALID_HANDLE_VALUE) {
-            HANDLE m = CreateFileMappingA(f, NULL, PAGE_READONLY, 0, sizeof(SharedMemoryBlock), NULL);
-            if (m != NULL) {
-                SharedMemoryBlock *view = (SharedMemoryBlock *)MapViewOfFile(
-                    m, FILE_MAP_READ, 0, 0, sizeof(SharedMemoryBlock)
-                );
-                if (view != NULL) {
-                    if (view->header.magic == MXIP_MAGIC && view->header.version == MXIP_VERSION) {
-                        g_file = f;
-                        g_mapping = m;
-                        g_shm = view;
-                    } else {
-                        UnmapViewOfFile(view);
-                        CloseHandle(m);
-                        CloseHandle(f);
-                    }
-                } else {
-                    CloseHandle(m);
-                    CloseHandle(f);
-                }
-            } else {
-                CloseHandle(f);
-            }
+        if (!try_map_shared_memory(TRUE)) {
+            g_shmWritable = FALSE;
+            try_map_shared_memory(FALSE);
         }
     }
     LeaveCriticalSection(&g_initLock);
@@ -332,16 +497,68 @@ static BOOL ensure_fallback_loaded(void) {
     return TRUE;
 }
 
+static void probe_wine_slots(void) {
+    if (g_shm == NULL) {
+        return;
+    }
+    /* Load on the first mapped XInput call so Wine Native First has a real mask
+       even when a game initially polls only a player currently assigned to SHM. */
+    if (__atomic_load_n(&g_fallbackState, __ATOMIC_ACQUIRE) == 0) {
+        ensure_fallback_loaded();
+    }
+    if (__atomic_load_n(&g_fallbackState, __ATOMIC_ACQUIRE) != 2 || g_fallback.getState == NULL) {
+        return;
+    }
+
+    ULONGLONG now = GetTickCount64();
+    if (g_wineProbePerformed && (now - g_lastWineProbe) < 250ULL) {
+        return;
+    }
+    if (InterlockedCompareExchange(&g_wineProbeInProgress, 1, 0) != 0) {
+        return;
+    }
+
+    uint32_t mask = 0;
+    for (DWORD w = 0; w < MXIP_MAX_SLOTS; ++w) {
+        MX_XINPUT_STATE state;
+        if (g_fallback.getState(w, &state) == ERROR_SUCCESS) {
+            mask |= (1U << w);
+        }
+    }
+
+    g_lastWineProbe = now;
+    g_wineProbePerformed = TRUE;
+    __atomic_store_n(&g_wineConnectedMask, mask, __ATOMIC_RELEASE);
+    if (g_shmWritable) {
+        __atomic_store_n(&g_shm->slots[0].wineFeedback, mask & 0x0FU, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&g_shm->slots[1].wineFeedback, 1U, __ATOMIC_ACQ_REL);
+    }
+    __atomic_store_n(&g_wineProbeInProgress, 0, __ATOMIC_RELEASE);
+}
+
 static MXSlotRoute resolve_slot(DWORD dwUserIndex) {
     if (g_shm == NULL) {
         return resolve_slot_route(dwUserIndex, NULL, 0);
     }
 
+    probe_wine_slots();
+
     uint32_t connected[MXIP_MAX_SLOTS];
+    uint32_t routeSpecs[MXIP_MAX_SLOTS];
     for (DWORD i = 0; i < MXIP_MAX_SLOTS; ++i) {
-        connected[i] = g_shm->slots[i].connected;
+        connected[i] = __atomic_load_n(&g_shm->slots[i].connected, __ATOMIC_ACQUIRE);
+        routeSpecs[i] = __atomic_load_n(&g_shm->slots[i].routeSpec, __ATOMIC_ACQUIRE);
     }
-    return resolve_slot_route(dwUserIndex, connected, MXIP_MAX_SLOTS);
+    uint32_t flags = __atomic_load_n(&g_shm->header.flags, __ATOMIC_ACQUIRE);
+    uint32_t wineMask = __atomic_load_n(&g_wineConnectedMask, __ATOMIC_ACQUIRE);
+    return resolve_slot_route_ex(
+        dwUserIndex, connected, routeSpecs, MXIP_MAX_SLOTS, flags, wineMask
+    );
+}
+
+static BOOL shm_slot_is_connected(DWORD slotIndex) {
+    return g_shm != NULL && slotIndex < MXIP_MAX_SLOTS &&
+        __atomic_load_n(&g_shm->slots[slotIndex].connected, __ATOMIC_ACQUIRE) != 0;
 }
 
 static DWORD read_shm_slot(DWORD slotIndex, MX_XINPUT_STATE *pState, BOOL includeGuide) {
@@ -405,7 +622,10 @@ DWORD WINAPI XInputGetState(DWORD dwUserIndex, MX_XINPUT_STATE *pState) {
 
     ensure_mapped();
     MXSlotRoute route = resolve_slot(dwUserIndex);
-    if (route.useShm) {
+    if (route.target == MXIP_TARGET_NONE) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    if (route.target == MXIP_TARGET_SHM) {
         return read_shm_slot(route.index, pState, FALSE);
     }
 
@@ -426,7 +646,10 @@ DWORD WINAPI XInputGetStateEx(DWORD dwUserIndex, MX_XINPUT_STATE *pState) {
 
     ensure_mapped();
     MXSlotRoute route = resolve_slot(dwUserIndex);
-    if (route.useShm) {
+    if (route.target == MXIP_TARGET_NONE) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    if (route.target == MXIP_TARGET_SHM) {
         return read_shm_slot(route.index, pState, TRUE);
     }
 
@@ -448,8 +671,11 @@ DWORD WINAPI XInputSetState(DWORD dwUserIndex, MX_XINPUT_VIBRATION *pVibration) 
 
     ensure_mapped();
     MXSlotRoute route = resolve_slot(dwUserIndex);
-    if (route.useShm) {
-        return ERROR_SUCCESS;
+    if (route.target == MXIP_TARGET_NONE) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    if (route.target == MXIP_TARGET_SHM) {
+        return shm_slot_is_connected(route.index) ? ERROR_SUCCESS : ERROR_DEVICE_NOT_CONNECTED;
     }
 
     if (ensure_fallback_loaded() && g_fallback.setState != NULL) {
@@ -468,13 +694,19 @@ DWORD WINAPI XInputGetCapabilities(DWORD dwUserIndex, DWORD dwFlags, MX_XINPUT_C
 
     ensure_mapped();
     MXSlotRoute route = resolve_slot(dwUserIndex);
-    if (!route.useShm) {
+    if (route.target == MXIP_TARGET_NONE) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    if (route.target == MXIP_TARGET_WINE) {
         if (ensure_fallback_loaded() && g_fallback.getCapabilities != NULL) {
             return g_fallback.getCapabilities(route.index, dwFlags, pCapabilities);
         }
         return ERROR_DEVICE_NOT_CONNECTED;
     }
 
+    if (!shm_slot_is_connected(route.index)) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
     memset(pCapabilities, 0, sizeof(*pCapabilities));
     pCapabilities->Type = 0x01;    /* XINPUT_DEVTYPE_GAMEPAD */
     pCapabilities->SubType = 0x01; /* XINPUT_DEVSUBTYPE_GAMEPAD */
@@ -509,13 +741,19 @@ DWORD WINAPI XInputGetBatteryInformation(
 
     ensure_mapped();
     MXSlotRoute route = resolve_slot(dwUserIndex);
-    if (!route.useShm) {
+    if (route.target == MXIP_TARGET_NONE) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    if (route.target == MXIP_TARGET_WINE) {
         if (ensure_fallback_loaded() && g_fallback.getBatteryInformation != NULL) {
             return g_fallback.getBatteryInformation(route.index, devType, pBatteryInformation);
         }
         return ERROR_DEVICE_NOT_CONNECTED;
     }
 
+    if (!shm_slot_is_connected(route.index)) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
     pBatteryInformation->BatteryType = 0x01;  /* BATTERY_TYPE_WIRED */
     pBatteryInformation->BatteryLevel = 0x03; /* BATTERY_LEVEL_FULL */
     return ERROR_SUCCESS;
@@ -531,13 +769,16 @@ DWORD WINAPI XInputGetKeystroke(DWORD dwUserIndex, DWORD dwReserved, MX_XINPUT_K
 
     ensure_mapped();
     MXSlotRoute route = resolve_slot(dwUserIndex);
-    if (!route.useShm) {
+    if (route.target == MXIP_TARGET_NONE) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    if (route.target == MXIP_TARGET_WINE) {
         if (ensure_fallback_loaded() && g_fallback.getKeystroke != NULL) {
             return g_fallback.getKeystroke(route.index, dwReserved, pKeystroke);
         }
         return ERROR_DEVICE_NOT_CONNECTED;
     }
-    return ERROR_EMPTY;
+    return shm_slot_is_connected(route.index) ? ERROR_EMPTY : ERROR_DEVICE_NOT_CONNECTED;
 }
 
 DWORD WINAPI XInputGetAudioDeviceIds(
@@ -553,7 +794,10 @@ DWORD WINAPI XInputGetAudioDeviceIds(
 
     ensure_mapped();
     MXSlotRoute route = resolve_slot(dwUserIndex);
-    if (!route.useShm) {
+    if (route.target == MXIP_TARGET_NONE) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    if (route.target == MXIP_TARGET_WINE) {
         /*
          * Wine's builtin XInputGetAudioDeviceIds is an unimplemented stub that raises
          * EXCEPTION_WINE_STUB and aborts the process. Probe connection via getState
@@ -568,6 +812,9 @@ DWORD WINAPI XInputGetAudioDeviceIds(
         }
     }
 
+    if (route.target == MXIP_TARGET_SHM && !shm_slot_is_connected(route.index)) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
     if (pRenderDeviceId && pRenderCount && *pRenderCount > 0) {
         pRenderDeviceId[0] = L'\0';
     }
@@ -590,7 +837,10 @@ DWORD WINAPI XInputGetDSoundAudioDeviceGuids(
 
     ensure_mapped();
     MXSlotRoute route = resolve_slot(dwUserIndex);
-    if (!route.useShm) {
+    if (route.target == MXIP_TARGET_NONE) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    if (route.target == MXIP_TARGET_WINE) {
         if (ensure_fallback_loaded() && g_fallback.getDSoundAudioDeviceGuids != NULL) {
             return g_fallback.getDSoundAudioDeviceGuids(
                 route.index, pDSoundRenderGuid, pDSoundCaptureGuid
@@ -599,6 +849,9 @@ DWORD WINAPI XInputGetDSoundAudioDeviceGuids(
         return ERROR_DEVICE_NOT_CONNECTED;
     }
 
+    if (!shm_slot_is_connected(route.index)) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
     if (pDSoundRenderGuid) memset(pDSoundRenderGuid, 0, sizeof(GUID));
     if (pDSoundCaptureGuid) memset(pDSoundCaptureGuid, 0, sizeof(GUID));
     return ERROR_SUCCESS;
@@ -616,6 +869,10 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
         g_fallbackModule = NULL;
         memset(&g_fallback, 0, sizeof(g_fallback));
         __atomic_store_n(&g_fallbackState, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_wineConnectedMask, 0, __ATOMIC_RELEASE);
+        g_wineProbePerformed = FALSE;
+        g_lastWineProbe = 0;
+        g_shmWritable = FALSE;
         if (g_shm != NULL) {
             UnmapViewOfFile(g_shm);
             g_shm = NULL;

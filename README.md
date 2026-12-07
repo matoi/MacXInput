@@ -11,7 +11,7 @@ Low-latency macOS userspace USB X-Input (XUSB) bridge written in Swift.
 
 ## Features
 
-- **Zero external Swift dependencies**: Uses only Apple's `IOKit`, `IOUSBHost`, `CoreGraphics`, and `AppKit` frameworks.
+- **Zero external Swift dependencies**: Uses only Apple's `IOKit`, `IOUSBHost`, `CoreGraphics`, `GameController`, and `AppKit` frameworks.
 - **Auto-detects generic X-Input controllers**: Matches standard USB XUSB interfaces (`0xFF / 0x5D / 0x01`) without hardcoding VID/PID lists, with automatic left-stick-to-D-pad fallback and Player 1 LED init.
 - **Multi-controller & hotplug**: Automatically attaches/detaches multiple controllers as you plug or unplug them, with global and per-controller enable/disable toggles.
 - **Low-latency hot path**: Keeps 4 DMA buffers permanently queued on the USB Interrupt IN pipe (`.userInteractive` QoS, App Nap disabled via `.latencyCritical`) and decodes 20-byte XUSB packets with zero heap allocations.
@@ -73,9 +73,9 @@ Each connected controller can use a different output backend. In the menu bar, o
 - **CrossOver XInput (Shared Memory)** — expose a native XInput player slot (`P1`–`P4`) to CrossOver/Wine.
 - **Player Slot (`Auto` / `P1`–`P4`)** — assign a preferred XInput player slot (swapping or displacing an existing occupant automatically).
 
-The parent controller item shows the active mode and USB interface (`if=<N>`), for example `[XInput P1] Vendor Product (VID:PID, if=3)`. Switching one controller's mode stops and re-attaches only that controller; other controllers keep running. Reloading the keymap re-attaches only keyboard-mode controllers. The shared memory bridge stays alive while at least one enabled controller is in CrossOver XInput mode and is released when none remain.
+The parent controller item shows the active mode and USB interface (`if=<N>`), for example `[XInput P1] Vendor Product (VID:PID, if=3)`. Switching one controller's mode stops and re-attaches only that controller; other controllers keep running. Reloading the keymap re-attaches only keyboard-mode controllers. The menu bar app keeps shared memory alive even with no CrossOver-mode USB controllers so player routing and Wine native feedback remain available.
 
-Per-controller modes, enabled states, and preferred player slots are saved to `~/.config/macxinput/settings.json`:
+Per-controller modes, enabled states, preferred player slots, explicit player routes, and Auto priority are saved to `~/.config/macxinput/settings.json`:
 
 ```json
 {
@@ -89,13 +89,38 @@ Per-controller modes, enabled states, and preferred player slots are saved to `~
   },
   "preferredPlayerSlots" : {
     "045E:028E:if=0:sn=ABC123" : 0
+  },
+  "slotPriority" : "macXInputFirst",
+  "playerSlotRoutes" : {
+    "0" : {
+      "type" : "macXInput",
+      "persistenceKey" : "045E:028E:if=0:sn=ABC123"
+    },
+    "1" : {
+      "type" : "wineNative",
+      "wineSlot" : 0
+    },
+    "2" : {
+      "type" : "none"
+    }
   }
 }
 ```
 
-Entries are keyed by `VID:PID:if=<N>:sn=<serial>` when the USB serial number is available, or `VID:PID:if=<N>` when it is not. Controllers with the same VID:PID and no serial number (or duplicate serial numbers) share the same persisted entry, so the last saved mode applies after restart; while the app is running, each connected controller still has its own independent in-session override.
+Entries are keyed by `VID:PID:if=<N>:sn=<serial>` when the USB serial number is available, or `VID:PID:if=<N>` when it is not. Controllers with the same VID:PID and no serial number (or duplicate serial numbers) share the same persisted entry, so the last saved mode applies after restart; while the app is running, each connected controller still has its own independent in-session override. Existing settings files without `slotPriority` or `playerSlotRoutes` remain compatible.
 
-### 4. CLI
+### 4. XInput Player Slots & Native Controllers
+
+The **XInput Player Slots** section configures each game-facing `P1`–`P4` independently:
+
+- **Auto** assigns sources using **Auto Slot Priority**: **MacXInput First** (default) or **Wine Native First**.
+- A connected **MacXInput** controller explicitly binds that player to the selected USB controller.
+- **Wine Native Slot 1–4** explicitly selects Wine's fallback index, including sparse/gapped connections; active slots are marked **Connected** when the Windows bridge reports them.
+- **None (Disabled)** makes that player report `ERROR_DEVICE_NOT_CONNECTED`.
+
+The per-controller **Player Slot (Auto / P1–P4)** submenu and this section update the same routes, including swaps and conflict clearing. While a CrossOver/Wine game is probing XInput, the menu shows its active Wine slots. It also lists macOS `GameController` devices (for example a Bluetooth DualSense pad) as read-only **macOS Native** information before a game starts.
+
+### 5. CLI
 
 ```bash
 swift build -c release

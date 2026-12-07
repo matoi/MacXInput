@@ -21,6 +21,7 @@ let package = Package(
       path: "Sources/MacXInputUSB",
       linkerSettings: [
         .linkedFramework("CoreGraphics"),
+        .linkedFramework("GameController"),
         .linkedFramework("IOKit"),
         .linkedFramework("IOUSBHost"),
       ]

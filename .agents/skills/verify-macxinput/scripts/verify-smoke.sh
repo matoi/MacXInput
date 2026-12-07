@@ -141,16 +141,31 @@ cat > "${SLOT_TEST_DIR}/slot_route_test.c" << EOF
 #include <assert.h>
 #include <stdio.h>
 
-static void expect_route(
+static void expect_route_ex(
     DWORD index,
     const uint32_t *connected,
-    DWORD slot_count,
-    int use_shm,
-    DWORD expected
+    const uint32_t *route_specs,
+    uint32_t flags,
+    uint32_t wine_mask,
+    int expected_target,
+    DWORD expected_index
 ) {
-    MXSlotRoute route = resolve_slot_route(index, connected, slot_count);
-    assert(route.useShm == use_shm);
-    assert(route.index == expected);
+    MXSlotRoute route = resolve_slot_route_ex(
+        index, connected, route_specs, MXIP_MAX_SLOTS, flags, wine_mask
+    );
+    assert(route.target == expected_target);
+    assert(route.index == expected_index);
+}
+
+static void expect_legacy(
+    DWORD index,
+    const uint32_t *connected,
+    int expected_target,
+    DWORD expected_index
+) {
+    MXSlotRoute route = resolve_slot_route(index, connected, MXIP_MAX_SLOTS);
+    assert(route.target == expected_target);
+    assert(route.index == expected_index);
 }
 
 int main(void) {
@@ -158,29 +173,75 @@ int main(void) {
     uint32_t slot0[MXIP_MAX_SLOTS] = {1, 0, 0, 0};
     uint32_t sparse[MXIP_MAX_SLOTS] = {1, 0, 1, 0};
     uint32_t all[MXIP_MAX_SLOTS] = {1, 1, 1, 1};
+    uint32_t explicit_routes[MXIP_MAX_SLOTS] = {
+        MXIP_ROUTE_WINE | (1U << 8),
+        MXIP_ROUTE_SHM,
+        MXIP_ROUTE_WINE,
+        MXIP_ROUTE_NONE
+    };
+    uint32_t mixed_routes[MXIP_MAX_SLOTS] = {
+        MXIP_ROUTE_WINE, MXIP_ROUTE_AUTO, MXIP_ROUTE_AUTO, MXIP_ROUTE_AUTO
+    };
+    uint32_t invalid_source[MXIP_MAX_SLOTS] = {
+        MXIP_ROUTE_SHM | (4U << 8), MXIP_ROUTE_AUTO, MXIP_ROUTE_AUTO, MXIP_ROUTE_AUTO
+    };
+    uint32_t invalid_wine_source[MXIP_MAX_SLOTS] = {
+        MXIP_ROUTE_WINE | (4U << 8), MXIP_ROUTE_AUTO, MXIP_ROUTE_AUTO, MXIP_ROUTE_AUTO
+    };
+    uint32_t unknown_kind[MXIP_MAX_SLOTS] = {
+        0x99U, MXIP_ROUTE_AUTO, MXIP_ROUTE_AUTO, MXIP_ROUTE_AUTO
+    };
     DWORD i;
 
-    for (i = 0; i < MXIP_MAX_SLOTS; ++i) {
-        expect_route(i, NULL, 0, 0, i); /* SHM missing -> passthrough */
-        expect_route(i, none, MXIP_MAX_SLOTS, 0, i);
+    assert(sizeof(SharedMemoryBlock) == 144);
+    assert(offsetof(SharedHeader, flags) == 12);
+    assert(offsetof(SharedSlot, routeSpec) == 24);
+    assert(offsetof(SharedSlot, wineFeedback) == 28);
+    assert(MXIP_TARGET_NONE == 0 && MXIP_TARGET_SHM == 1 && MXIP_TARGET_WINE == 2);
+
+    /* Missing shared memory always passes through to the same Wine index. */
+    for (i = 0; i <= MXIP_MAX_SLOTS; ++i) {
+        expect_route_ex(i, NULL, NULL, 0, 0, MXIP_TARGET_WINE, i);
     }
 
-    expect_route(0, slot0, MXIP_MAX_SLOTS, 1, 0);
-    expect_route(1, slot0, MXIP_MAX_SLOTS, 0, 0);
-    expect_route(2, slot0, MXIP_MAX_SLOTS, 0, 1);
-    expect_route(3, slot0, MXIP_MAX_SLOTS, 0, 2);
-
-    expect_route(0, sparse, MXIP_MAX_SLOTS, 1, 0);
-    expect_route(1, sparse, MXIP_MAX_SLOTS, 0, 0);
-    expect_route(2, sparse, MXIP_MAX_SLOTS, 1, 2);
-    expect_route(3, sparse, MXIP_MAX_SLOTS, 0, 1);
-
+    /* Legacy AUTO behavior remains 1:1 SHM plus compacted Wine fallback. */
     for (i = 0; i < MXIP_MAX_SLOTS; ++i) {
-        expect_route(i, all, MXIP_MAX_SLOTS, 1, i);
+        expect_legacy(i, none, MXIP_TARGET_WINE, i);
+    }
+    expect_legacy(0, slot0, MXIP_TARGET_SHM, 0);
+    expect_legacy(1, slot0, MXIP_TARGET_WINE, 0);
+    expect_legacy(2, slot0, MXIP_TARGET_WINE, 1);
+    expect_legacy(3, slot0, MXIP_TARGET_WINE, 2);
+    expect_legacy(0, sparse, MXIP_TARGET_SHM, 0);
+    expect_legacy(1, sparse, MXIP_TARGET_WINE, 0);
+    expect_legacy(2, sparse, MXIP_TARGET_SHM, 2);
+    expect_legacy(3, sparse, MXIP_TARGET_WINE, 1);
+    for (i = 0; i < MXIP_MAX_SLOTS; ++i) {
+        expect_legacy(i, all, MXIP_TARGET_SHM, i);
     }
 
-    /* Out-of-range is rejected by the public entry points; helper passes through. */
-    expect_route(4, NULL, 0, 0, 4);
+    /* Gapped Wine native indices are filled by connection mask, not compacted. */
+    expect_route_ex(0, none, NULL, 0, 0x2U, MXIP_TARGET_WINE, 1);
+
+    /* Wine Native First consumes Wine 0 before assigning connected SHM 0. */
+    expect_route_ex(0, slot0, NULL, MXIP_FLAG_WINE_PRIORITY, 0x1U, MXIP_TARGET_WINE, 0);
+    expect_route_ex(1, slot0, NULL, MXIP_FLAG_WINE_PRIORITY, 0x1U, MXIP_TARGET_SHM, 0);
+
+    /* Explicit routes form an arbitrary exact permutation and can disable P4. */
+    expect_route_ex(0, all, explicit_routes, 0, 0, MXIP_TARGET_WINE, 1);
+    expect_route_ex(1, all, explicit_routes, 0, 0, MXIP_TARGET_SHM, 0);
+    expect_route_ex(2, all, explicit_routes, 0, 0, MXIP_TARGET_WINE, 0);
+    expect_route_ex(3, all, explicit_routes, 0, 0, MXIP_TARGET_NONE, 3);
+
+    /* Explicit Wine 0 is reserved before AUTO P2 receives connected SHM 0. */
+    expect_route_ex(0, slot0, mixed_routes, 0, 0, MXIP_TARGET_WINE, 0);
+    expect_route_ex(1, slot0, mixed_routes, 0, 0, MXIP_TARGET_SHM, 0);
+
+    /* Out-of-range players, invalid source indices, and unknown kinds are safe. */
+    expect_route_ex(4, all, NULL, 0, 0, MXIP_TARGET_NONE, 4);
+    expect_route_ex(0, all, invalid_source, 0, 0, MXIP_TARGET_NONE, 0);
+    expect_route_ex(0, all, invalid_wine_source, 0, 0, MXIP_TARGET_NONE, 0);
+    expect_route_ex(0, all, unknown_kind, 0, 0, MXIP_TARGET_NONE, 0);
 
     printf("slot route tests passed\n");
     return 0;
