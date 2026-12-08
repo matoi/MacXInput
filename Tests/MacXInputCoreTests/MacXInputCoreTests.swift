@@ -993,3 +993,341 @@ struct PlayerSlotRouteSettingsTests {
     #expect(settings.preferredPlayerSlots.isEmpty)
   }
 }
+
+@Suite("Shared Memory Host Heartbeat & Reset Epoch Tests")
+struct SharedMemoryHostHeartbeatTests {
+  private func makeBridge() throws -> (SharedMemoryBridge, String) {
+    let path = "/tmp/macxinput-test-\(UUID().uuidString).shm"
+    return (try SharedMemoryBridge(path: path), path)
+  }
+
+  /// Writes a raw little-endian UInt32 directly into the backing file (simulates the DLL).
+  private func writeRawUInt32(_ value: UInt32, at offset: UInt64, path: String) throws {
+    guard let handle = FileHandle(forWritingAtPath: path) else {
+      throw POSIXError(.EIO)
+    }
+    defer { try? handle.close() }
+    var littleEndian = value.littleEndian
+    let data = withUnsafeBytes(of: &littleEndian) { Data($0) }
+    handle.seek(toFileOffset: offset)
+    handle.write(data)
+    try handle.synchronize()
+  }
+
+  @Test("Reused wineFeedback fields stay inside the 144-byte version-1 layout")
+  func hostFieldsFitVersion1Layout() {
+    #expect(SharedMemoryLayout.hostHeartbeatOffset == 108)
+    #expect(SharedMemoryLayout.slotResetEpochOffset == 140)
+    #expect(SharedMemoryLayout.slotResetEpochOffset + 4 == SharedMemoryLayout.totalSize)
+    #expect(SharedMemoryLayout.totalSize == 144)
+    #expect(SharedMemoryLayout.autoReassignFlag == 0x0000_0002)
+    #expect(SharedMemoryLayout.autoReassignFlag & SharedMemoryLayout.winePriorityFlag == 0)
+  }
+
+  @Test("bumpHostHeartbeat is monotonic and never stores zero, including wraparound")
+  func hostHeartbeatNeverStoresZero() throws {
+    let (bridge, path) = try makeBridge()
+    defer { unlink(path) }
+
+    #expect(bridge.readHostHeartbeat() == 0)
+    bridge.bumpHostHeartbeat()
+    #expect(bridge.readHostHeartbeat() == 1)
+    bridge.bumpHostHeartbeat()
+    #expect(bridge.readHostHeartbeat() == 2)
+
+    // Seeding the raw field at UInt32.max wraps back to 1, never 0.
+    try writeRawUInt32(
+      UInt32.max, at: UInt64(SharedMemoryLayout.hostHeartbeatOffset), path: path
+    )
+    #expect(bridge.readHostHeartbeat() == UInt32.max)
+    bridge.bumpHostHeartbeat()
+    #expect(bridge.readHostHeartbeat() == 1)
+
+    // One below the boundary increments to the maximum value.
+    try writeRawUInt32(
+      UInt32.max - 1, at: UInt64(SharedMemoryLayout.hostHeartbeatOffset), path: path
+    )
+    bridge.bumpHostHeartbeat()
+    #expect(bridge.readHostHeartbeat() == UInt32.max)
+  }
+
+  @Test("bumpSlotResetEpoch increments monotonically")
+  func slotResetEpochIncrements() throws {
+    let (bridge, path) = try makeBridge()
+    defer { unlink(path) }
+
+    #expect(bridge.readSlotResetEpoch() == 0)
+    bridge.bumpSlotResetEpoch()
+    #expect(bridge.readSlotResetEpoch() == 1)
+    bridge.bumpSlotResetEpoch()
+    #expect(bridge.readSlotResetEpoch() == 2)
+  }
+
+  @Test("autoReassign flag is independent of the Wine priority flag")
+  func autoReassignFlagIndependence() throws {
+    let (bridge, path) = try makeBridge()
+    defer { unlink(path) }
+
+    bridge.setFlags(SharedMemoryLayout.winePriorityFlag)
+    #expect(bridge.readFlags() == SharedMemoryLayout.winePriorityFlag)
+    #expect(bridge.readFlags() & SharedMemoryLayout.autoReassignFlag == 0)
+
+    bridge.setFlags(SharedMemoryLayout.winePriorityFlag | SharedMemoryLayout.autoReassignFlag)
+    #expect(bridge.readFlags() == (SharedMemoryLayout.winePriorityFlag | SharedMemoryLayout.autoReassignFlag))
+
+    bridge.setFlags(SharedMemoryLayout.autoReassignFlag)
+    #expect(bridge.readFlags() == SharedMemoryLayout.autoReassignFlag)
+    #expect(bridge.readFlags() & SharedMemoryLayout.winePriorityFlag == 0)
+  }
+
+  @Test("Controller writes preserve heartbeat, epoch, route specs, and Wine feedback")
+  func writesPreserveHostOwnedFields() throws {
+    let (bridge, path) = try makeBridge()
+    defer { unlink(path) }
+
+    bridge.bumpHostHeartbeat()
+    bridge.bumpHostHeartbeat()
+    bridge.bumpSlotResetEpoch()
+    bridge.setRouteSpec(.shm(2), for: 0)
+    bridge.setRouteSpec(.wine(1), for: 1)
+    try writeRawUInt32(0b0101, at: UInt64(SharedMemoryLayout.wineConnectedMaskOffset), path: path)
+    try writeRawUInt32(77, at: UInt64(SharedMemoryLayout.wineHeartbeatOffset), path: path)
+
+    for slot in 0..<SharedMemoryLayout.maxSlots {
+      bridge.write(slot: slot, state: XInputState(buttons: [.a], leftTrigger: 128), connected: true)
+    }
+    bridge.disconnect(slot: 0)
+
+    #expect(bridge.readHostHeartbeat() == 2)
+    #expect(bridge.readSlotResetEpoch() == 1)
+    #expect(bridge.routeSpec(for: 0) == .shm(2))
+    #expect(bridge.routeSpec(for: 1) == .wine(1))
+    let feedback = bridge.wineFeedback()
+    #expect(feedback.connectedMask == 0b0101)
+    #expect(feedback.heartbeat == 77)
+    #expect(bridge.read(slot: 0)?.connected == false)
+    #expect(bridge.read(slot: 1)?.state == XInputState(buttons: [.a], leftTrigger: 128))
+  }
+}
+
+@Suite("Auto-Reassign Settings Tests")
+struct AutoReassignSettingsTests {
+  @Test("autoReassignSlots round-trips through JSON in both states")
+  func autoReassignSlotsRoundTrip() throws {
+    for value in [true, false] {
+      let settings = ControllerSettings(autoReassignSlots: value)
+      #expect(settings.autoReassignSlots == value)
+      let data = try JSONEncoder().encode(settings)
+      let decoded = try JSONDecoder().decode(ControllerSettings.self, from: data)
+      #expect(decoded.autoReassignSlots == value)
+      #expect(decoded == settings)
+    }
+  }
+
+  @Test("Legacy settings JSON without autoReassignSlots decodes to the sticky default")
+  func legacyJsonDefaultsAutoReassignToFalse() throws {
+    let legacy = try JSONDecoder().decode(
+      ControllerSettings.self,
+      from: Data(#"{"defaultOutputMode":"keyboard","slotPriority":"wineNativeFirst"}"#.utf8)
+    )
+    #expect(legacy.autoReassignSlots == false)
+
+    let empty = try JSONDecoder().decode(ControllerSettings.self, from: Data("{}".utf8))
+    #expect(empty.autoReassignSlots == false)
+
+    let explicit = try JSONDecoder().decode(
+      ControllerSettings.self,
+      from: Data(#"{"autoReassignSlots":true}"#.utf8)
+    )
+    #expect(explicit.autoReassignSlots == true)
+  }
+}
+
+@Suite("Sticky Player Slot Reservation Tests")
+struct StickyPlayerSlotAllocatorTests {
+  /// Two identical controllers without serial numbers share this persistence key.
+  private let twinKey = "045E:028E:if=0"
+  private let otherKey = "1234:5678:if=0:sn=Z"
+
+  private func assign(
+    _ allocator: inout PlayerSlotAllocator,
+    id: ControllerID,
+    key: String,
+    allowDisplace: Bool = false
+  ) -> (slot: Int?, displacedID: ControllerID?) {
+    allocator.assignSticky(
+      id,
+      persistenceKey: key,
+      mode: .crossoverXInput,
+      enabled: true,
+      allowDisplace: allowDisplace
+    )
+  }
+
+  @Test("Sticky reservation preserves a disconnected controller's slot for the same key")
+  func stickyReservationPreservesSlotForSameKey() {
+    var allocator = PlayerSlotAllocator()
+    let first = ControllerID(locationID: 1, interfaceNumber: 0)
+    let second = ControllerID(locationID: 2, interfaceNumber: 0)
+    let third = ControllerID(locationID: 3, interfaceNumber: 0)
+
+    // Two identical-key controllers (no serial numbers) occupy slots 0 and 1.
+    #expect(assign(&allocator, id: first, key: twinKey).slot == 0)
+    #expect(assign(&allocator, id: second, key: twinKey).slot == 1)
+    #expect(allocator.stickyReservations[0] == twinKey)
+    #expect(allocator.stickyReservations[1] == twinKey)
+
+    // One twin unplugs: its slot stays reserved for the shared key.
+    allocator.releaseLeavingReservation(second)
+    #expect(allocator.assignedSlot(for: second) == nil)
+    #expect(allocator.stickyReservations[1] == twinKey)
+
+    // A different controller cannot steal the reserved slot.
+    #expect(assign(&allocator, id: third, key: otherKey).slot == 2)
+
+    // The same-key controller reclaims its original slot on reconnect.
+    #expect(assign(&allocator, id: second, key: twinKey).slot == 1)
+  }
+
+  @Test("A different persistence key routes to the next unreserved slot")
+  func differentKeyRoutesToNextUnreservedSlot() {
+    var allocator = PlayerSlotAllocator()
+    let resident = ControllerID(locationID: 1, interfaceNumber: 0)
+    #expect(assign(&allocator, id: resident, key: twinKey).slot == 0)
+
+    // Slot 1 becomes reserved when its identical-key controller unplugs.
+    let twin = ControllerID(locationID: 2, interfaceNumber: 0)
+    #expect(assign(&allocator, id: twin, key: twinKey).slot == 1)
+    allocator.releaseLeavingReservation(twin)
+
+    let newcomer = ControllerID(locationID: 3, interfaceNumber: 0)
+    let result = assign(&allocator, id: newcomer, key: otherKey)
+    #expect(result.slot == 2)
+    #expect(result.displacedID == nil)
+    #expect(allocator.assignedSlot(for: resident) == 0)
+  }
+
+  @Test("allowDisplace false never evicts an active occupant")
+  func allowDisplaceFalseKeepsActiveOccupant() {
+    var allocator = PlayerSlotAllocator()
+    let resident = ControllerID(locationID: 1, interfaceNumber: 0)
+    let newcomer = ControllerID(locationID: 2, interfaceNumber: 0)
+
+    #expect(assign(&allocator, id: resident, key: twinKey, allowDisplace: true).slot == 0)
+    // The newcomer must never displace the resident while sticky assignment is on.
+    let result = assign(&allocator, id: newcomer, key: otherKey, allowDisplace: false)
+    #expect(result.slot == 1)
+    #expect(result.displacedID == nil)
+    #expect(allocator.assignedSlot(for: resident) == 0)
+    #expect(allocator.assignedSlot(for: newcomer) == 1)
+  }
+
+  @Test("clearDisconnectedReservations frees only disconnected slots")
+  func clearDisconnectedReservationsFreesOnlyDisconnected() {
+    var allocator = PlayerSlotAllocator()
+    let ids = (0..<4).map { ControllerID(locationID: UInt32($0 + 1), interfaceNumber: 0) }
+    for index in 0..<4 {
+      #expect(assign(&allocator, id: ids[index], key: "key\(index)").slot == index)
+    }
+
+    // Two controllers unplug, keeping their slots reserved.
+    allocator.releaseLeavingReservation(ids[2])
+    allocator.releaseLeavingReservation(ids[3])
+    #expect(allocator.stickyReservations[2] == "key2")
+    #expect(allocator.stickyReservations[3] == "key3")
+
+    // Clearing frees only the disconnected reservations; active owners stay put.
+    allocator.clearDisconnectedReservations()
+    #expect(allocator.stickyReservations[0] == "key0")
+    #expect(allocator.stickyReservations[1] == "key1")
+    #expect(allocator.stickyReservations[2] == nil)
+    #expect(allocator.stickyReservations[3] == nil)
+
+    // A new controller can now reuse the freed slot.
+    let newcomer = ControllerID(locationID: 99, interfaceNumber: 0)
+    #expect(assign(&allocator, id: newcomer, key: "newkey").slot == 2)
+  }
+
+  @Test("All four slots active or reserved leave no room for a new controller")
+  func allSlotsActiveOrReservedReturnsNil() {
+    var allocator = PlayerSlotAllocator()
+    let ids = (0..<4).map { ControllerID(locationID: UInt32($0 + 1), interfaceNumber: 0) }
+    for index in 0..<4 {
+      #expect(assign(&allocator, id: ids[index], key: "key\(index)").slot == index)
+    }
+
+    // Boundary: no free SHM slot exists for a 5th controller.
+    let fifth = ControllerID(locationID: 50, interfaceNumber: 0)
+    #expect(assign(&allocator, id: fifth, key: "key4").slot == nil)
+    #expect(allocator.assignedSlot(for: fifth) == nil)
+
+    // Even after one controller unplugs (slot stays reserved), a different
+    // controller still cannot join.
+    allocator.releaseLeavingReservation(ids[3])
+    #expect(assign(&allocator, id: fifth, key: "key4").slot == nil)
+
+    // The same key reclaims its own reserved slot.
+    #expect(assign(&allocator, id: ids[3], key: "key3").slot == 3)
+  }
+
+  @Test("Plain release frees the slot and its reservation for dynamic reuse")
+  func plainReleaseDropsReservation() {
+    var allocator = PlayerSlotAllocator()
+    let first = ControllerID(locationID: 1, interfaceNumber: 0)
+    let second = ControllerID(locationID: 2, interfaceNumber: 0)
+    #expect(assign(&allocator, id: first, key: twinKey).slot == 0)
+
+    // A mode switch or disable performs a plain release: no sticky reservation.
+    allocator.release(first)
+    #expect(allocator.stickyReservations.isEmpty)
+    #expect(assign(&allocator, id: second, key: otherKey).slot == 0)
+  }
+
+  @Test("replaceReservations installs active ownership for sticky mode")
+  func replaceReservationsRebuildsOwnership() {
+    var allocator = PlayerSlotAllocator()
+    allocator.replaceReservations([0: twinKey, 2: otherKey])
+    #expect(allocator.stickyReservations == [0: twinKey, 2: otherKey])
+
+    // Empty keys and negative slots are ignored.
+    allocator.replaceReservations([-1: twinKey, 3: ""])
+    #expect(allocator.stickyReservations.isEmpty)
+
+    // A same-key controller reclaims the installed reservation.
+    allocator.replaceReservations([1: twinKey])
+    let controller = ControllerID(locationID: 7, interfaceNumber: 0)
+    #expect(assign(&allocator, id: controller, key: twinKey).slot == 1)
+  }
+}
+
+@Suite("Wine Session Activity Tracker Tests")
+struct WineSessionActivityTrackerTests {
+  @Test("Triggers one reset after 3s of inactivity and re-arms on a new heartbeat")
+  func inactivityThresholdBoundaries() {
+    var tracker = WineSessionActivityTracker(inactivityThreshold: 3.0)
+    let base = Date(timeIntervalSinceReferenceDate: 1_000)
+
+    // No Wine session yet: a zero heartbeat never triggers a reset.
+    #expect(tracker.observe(heartbeat: 0, now: base) == false)
+    #expect(tracker.observe(heartbeat: 0, now: base.addingTimeInterval(120)) == false)
+
+    // The Wine session becomes active.
+    #expect(tracker.observe(heartbeat: 5, now: base.addingTimeInterval(200)) == false)
+
+    // 2.9 s of unchanged heartbeat: below the threshold, no reset.
+    #expect(tracker.observe(heartbeat: 5, now: base.addingTimeInterval(202.9)) == false)
+
+    // 3.0 s: the session is considered ended and the reset fires exactly once.
+    #expect(tracker.observe(heartbeat: 5, now: base.addingTimeInterval(203.0)) == true)
+
+    // Staying inactive must not repeat the reset.
+    #expect(tracker.observe(heartbeat: 5, now: base.addingTimeInterval(204.0)) == false)
+    #expect(tracker.observe(heartbeat: 5, now: base.addingTimeInterval(300.0)) == false)
+
+    // A new heartbeat re-arms the tracker for the next session.
+    #expect(tracker.observe(heartbeat: 6, now: base.addingTimeInterval(301.0)) == false)
+    #expect(tracker.observe(heartbeat: 6, now: base.addingTimeInterval(303.9)) == false)
+    #expect(tracker.observe(heartbeat: 6, now: base.addingTimeInterval(304.0)) == true)
+  }
+}
+

@@ -102,13 +102,17 @@ public struct ControllerSettings: Codable, Equatable, Sendable {
   /// Explicit game-facing player routes. Missing entries mean Auto.
   public var playerSlotRoutes: [Int: PlayerSlotRoute]
 
+  /// When `false` (default), player slots stay latched to their controller across disconnects.
+  public var autoReassignSlots: Bool
+
   public init(
     defaultOutputMode: OutputMode = .keyboard,
     outputModes: [String: OutputMode] = [:],
     enabledStates: [String: Bool] = [:],
     preferredPlayerSlots: [String: Int] = [:],
     slotPriority: SlotPriority = .macXInputFirst,
-    playerSlotRoutes: [Int: PlayerSlotRoute] = [:]
+    playerSlotRoutes: [Int: PlayerSlotRoute] = [:],
+    autoReassignSlots: Bool = false
   ) {
     self.defaultOutputMode = defaultOutputMode
     self.outputModes = outputModes
@@ -121,6 +125,7 @@ public struct ControllerSettings: Codable, Equatable, Sendable {
         result[entry.key] = route
       }
     }
+    self.autoReassignSlots = autoReassignSlots
   }
 
   private enum CodingKeys: String, CodingKey {
@@ -130,6 +135,7 @@ public struct ControllerSettings: Codable, Equatable, Sendable {
     case preferredPlayerSlots
     case slotPriority
     case playerSlotRoutes
+    case autoReassignSlots
   }
 
   /// Decodes legacy or minimal JSON (`{}` / missing fields) using safe defaults.
@@ -159,6 +165,8 @@ public struct ControllerSettings: Codable, Equatable, Sendable {
         result[playerSlot] = route
       }
     }
+    self.autoReassignSlots =
+      try container.decodeIfPresent(Bool.self, forKey: .autoReassignSlots) ?? false
   }
 
   public func encode(to encoder: Encoder) throws {
@@ -172,6 +180,7 @@ public struct ControllerSettings: Codable, Equatable, Sendable {
       try container.encode(preferredPlayerSlots, forKey: .preferredPlayerSlots)
     }
     try container.encode(slotPriority, forKey: .slotPriority)
+    try container.encode(autoReassignSlots, forKey: .autoReassignSlots)
     if !playerSlotRoutes.isEmpty {
       let stringKeyedRoutes = playerSlotRoutes.reduce(into: [String: PlayerSlotRoute]()) { result, entry in
         guard entry.key >= 0 && entry.key < SharedMemoryLayout.maxSlots else { return }
@@ -346,8 +355,18 @@ public struct ControllerSettings: Codable, Equatable, Sendable {
 public struct PlayerSlotAllocator: Equatable, Sendable {
   public private(set) var assignments: [ControllerID: Int]
 
-  public init(assignments: [ControllerID: Int] = [:]) {
+  /// Sticky reservation map: shared-memory source slot -> `XUSBDeviceInfo.persistenceKey`.
+  ///
+  /// Entries survive a controller disconnect so the same physical device reclaims its original
+  /// source slot (and therefore its latched game-facing player slot) on reconnect.
+  public private(set) var stickyReservations: [Int: String]
+
+  public init(
+    assignments: [ControllerID: Int] = [:],
+    stickyReservations: [Int: String] = [:]
+  ) {
     self.assignments = assignments
+    self.stickyReservations = stickyReservations
   }
 
   public var usedSlots: Set<Int> {
@@ -425,7 +444,78 @@ public struct PlayerSlotAllocator: Equatable, Sendable {
     return (slot, nil)
   }
 
-  public mutating func release(_ id: ControllerID) {
+  /// Sticky assignment used when `autoReassignSlots == false`.
+  ///
+  /// Reuses the controller's own reservation first, then the lowest slot that is either
+  /// unreserved or reserved for the same `persistenceKey`. Slots reserved by *other* devices are
+  /// never stolen, which keeps a disconnected controller's game-facing player slot warm.
+  @discardableResult
+  public mutating func assignSticky(
+    _ id: ControllerID,
+    persistenceKey: String,
+    mode: OutputMode,
+    enabled: Bool,
+    allowDisplace: Bool,
+    capacity: Int = SharedMemoryLayout.maxSlots
+  ) -> (slot: Int?, displacedID: ControllerID?) {
+    guard mode == .crossoverXInput && enabled else {
+      release(id)
+      return (nil, nil)
+    }
+
+    if let existing = assignments[id] {
+      stickyReservations[existing] = persistenceKey
+      return (existing, nil)
+    }
+
+    let occupied = usedSlots
+    let preferredReservation = (0..<capacity).first { candidate in
+      stickyReservations[candidate] == persistenceKey && !occupied.contains(candidate)
+    }
+    if let slot = preferredReservation {
+      assignments[id] = slot
+      stickyReservations[slot] = persistenceKey
+      return (slot, nil)
+    }
+
+    guard let slot = (0..<capacity).first(where: { candidate in
+      guard !occupied.contains(candidate) else { return false }
+      guard let reservation = stickyReservations[candidate] else { return true }
+      return reservation == persistenceKey
+    }) else {
+      return (nil, nil)
+    }
+    assignments[id] = slot
+    stickyReservations[slot] = persistenceKey
+    return (slot, nil)
+  }
+
+  /// Releases the active assignment while keeping its sticky reservation reserved for reconnect.
+  public mutating func releaseLeavingReservation(_ id: ControllerID) {
     assignments.removeValue(forKey: id)
+  }
+
+  /// Frees reservations whose slot no longer has an active controller, preserving live ones.
+  public mutating func clearDisconnectedReservations() {
+    let activeSlots = Set(assignments.values)
+    stickyReservations = stickyReservations.filter { activeSlots.contains($0.key) }
+  }
+
+  /// Drops every sticky reservation, restoring pure dynamic allocation.
+  public mutating func clearAllReservations() {
+    stickyReservations.removeAll()
+  }
+
+  /// Replaces the reservation map (source slot -> persistenceKey of its owner).
+  public mutating func replaceReservations(_ map: [Int: String]) {
+    stickyReservations = map.filter { $0.key >= 0 && !$0.value.isEmpty }
+  }
+
+  public mutating func release(_ id: ControllerID) {
+    guard let slot = assignments.removeValue(forKey: id) else { return }
+    // Keep the reservation only when another active controller still occupies the slot.
+    if !assignments.values.contains(slot) {
+      stickyReservations.removeValue(forKey: slot)
+    }
   }
 }

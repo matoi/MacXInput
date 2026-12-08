@@ -307,6 +307,23 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     priorityItem.submenu = priorityMenu
     menu.addItem(priorityItem)
 
+    let autoReassignItem = NSMenuItem(
+      title: "Auto-Reassign on Change",
+      action: #selector(toggleAutoReassignSlots),
+      keyEquivalent: ""
+    )
+    autoReassignItem.target = self
+    autoReassignItem.state = (manager?.autoReassignSlots ?? false) ? .on : .off
+    menu.addItem(autoReassignItem)
+
+    let resetAutoItem = NSMenuItem(
+      title: "Reset Auto Slots",
+      action: #selector(resetAutoSlots),
+      keyEquivalent: ""
+    )
+    resetAutoItem.target = self
+    menu.addItem(resetAutoItem)
+
     if wineHeartbeatIsActive {
       let activeSlots = (0..<SharedMemoryLayout.maxSlots)
         .filter { latestWineFeedback.isConnected(wineSlot: $0) }
@@ -489,6 +506,14 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
   @objc private func selectSlotPriority(_ sender: NSMenuItem) {
     manager.setSlotPriority(sender.tag == 1 ? .wineNativeFirst : .macXInputFirst)
+  }
+
+  @objc private func toggleAutoReassignSlots() {
+    manager.setAutoReassignSlots(!(manager.autoReassignSlots))
+  }
+
+  @objc private func resetAutoSlots() {
+    manager.resetAutoSlots()
   }
 
   @objc private func openAccessibilitySettings() {

@@ -118,6 +118,11 @@ The **XInput Player Slots** section configures each game-facing `P1`–`P4` inde
 - **Wine Native Slot 1–4** explicitly selects Wine's fallback index, including sparse/gapped connections; active slots are marked **Connected** when the Windows bridge reports them.
 - **None (Disabled)** makes that player report `ERROR_DEVICE_NOT_CONNECTED`.
 
+By default player slots are **sticky**: an unplugged controller keeps its slot reserved so the same controller reclaims `P1`–`P4` on reconnect, and other controllers never steal an active player's slot. A newly connected controller takes the next free player slot. Sticky reservations are kept for the current routing epoch; **Reset Auto Slots** clears the reservations for disconnected controllers (active controllers stay put) so a newly connected controller can be assigned to the lowest free player.
+
+- **Auto-Reassign on Change** (default **OFF**) restores the legacy dynamic behavior, where remaining controllers shift/promote into the lowest free player slot when one disconnects. Turning it off again re-enables sticky assignment.
+- **Reset Auto Slots** clears disconnected reservations and tells the Windows bridge to re-evaluate Auto routes.
+
 The per-controller **Player Slot (Auto / P1–P4)** submenu and this section update the same routes, including swaps and conflict clearing. While a CrossOver/Wine game is probing XInput, the menu shows its active Wine slots. It also lists macOS `GameController` devices (for example a Bluetooth DualSense pad) as read-only **macOS Native** information before a game starts.
 
 ### 5. CLI

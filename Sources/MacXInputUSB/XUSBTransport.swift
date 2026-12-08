@@ -194,6 +194,32 @@ public enum XUSBDeviceDiscovery {
 /// - Decodes the 20-byte XUSB report directly inside the `.userInteractive` callback without
 ///   actor hops, Task spawning, or heap allocations.
 public final class XUSBReader: @unchecked Sendable {
+  /// Single-shot bridge from the IOKit interest handler to the reader instance.
+  ///
+  /// The interest handler is passed to `IOUSBHostInterface` before every stored property is
+  /// initialized, so it cannot capture `self` directly.
+  private final class DisconnectSink: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handler: ((IOReturn) -> Void)?
+
+    func install(_ handler: @escaping (IOReturn) -> Void) {
+      lock.lock()
+      self.handler = handler
+      lock.unlock()
+    }
+
+    func fire(_ status: IOReturn) {
+      let handler: ((IOReturn) -> Void)?
+      lock.lock()
+      handler = self.handler
+      lock.unlock()
+      handler?(status)
+    }
+  }
+
+  /// `kIOMessageServiceIsTerminated` (`iokit_common_msg(0x010)`) is not importable into Swift.
+  private static let serviceTerminatedMessage: UInt32 = 0xE000_0010
+
   private let interface: IOUSBHostInterface
   private let pipe: IOUSBHostPipe
   private let outPipe: IOUSBHostPipe?
@@ -201,13 +227,20 @@ public final class XUSBReader: @unchecked Sendable {
   private let queue: DispatchQueue
   private let onReport: (XInputState, UInt64) -> Void
   private let onDisconnect: (IOReturn) -> Void
+  private let disconnectSink: DisconnectSink
   private let lock = NSLock()
   private var isRunning = false
+  private var isDestroyed = false
   private var buffers: [NSMutableData] = []
   private var activityToken: NSObjectProtocol?
 
   public let endpointAddress: UInt8
   public let pollingIntervalMs: UInt8
+
+  /// Reports whether the Interrupt IN pipeline is still actively reading.
+  public var isActive: Bool {
+    lock.withLock { isRunning && !isDestroyed }
+  }
 
   public init(
     device: XUSBDeviceInfo,
@@ -224,13 +257,20 @@ public final class XUSBReader: @unchecked Sendable {
       qos: .userInteractive
     )
 
+    let sink = DisconnectSink()
     let usbInterface: IOUSBHostInterface
     do {
       usbInterface = try IOUSBHostInterface(
         __ioService: service,
         options: [],
         queue: queue,
-        interestHandler: nil
+        interestHandler: { _, messageType, _ in
+          // Some hubs complete pending Interrupt IN transfers only with `kIOReturnAborted`,
+          // so the termination message is the only reliable disconnect signal.
+          if messageType == XUSBReader.serviceTerminatedMessage {
+            sink.fire(kIOReturnAborted)
+          }
+        }
       )
     } catch {
       throw XUSBTransportError.openFailed(error.localizedDescription)
@@ -265,6 +305,11 @@ public final class XUSBReader: @unchecked Sendable {
     self.queue = queue
     self.onReport = onReport
     self.onDisconnect = onDisconnect
+    self.disconnectSink = sink
+
+    sink.install { [weak self] status in
+      self?.handleTransportFailure(status)
+    }
   }
 
   deinit {
@@ -275,7 +320,7 @@ public final class XUSBReader: @unchecked Sendable {
   public func start(pipelineDepth: Int = 4) throws {
     lock.lock()
     defer { lock.unlock() }
-    guard !isRunning else { return }
+    guard !isRunning, !isDestroyed else { return }
 
     activityToken = ProcessInfo.processInfo.beginActivity(
       options: [.latencyCritical, .userInitiated],
@@ -313,7 +358,10 @@ public final class XUSBReader: @unchecked Sendable {
 
   public func stop() {
     lock.lock()
-    let wasRunning = isRunning
+    // `isDestroyed` is the single-shot gate: a disconnect callback may already have cleared
+    // `isRunning`, but the transport still needs to abort and destroy exactly once.
+    let shouldTearDown = !isDestroyed
+    isDestroyed = true
     isRunning = false
     let token = activityToken
     activityToken = nil
@@ -323,9 +371,20 @@ public final class XUSBReader: @unchecked Sendable {
     if let token {
       ProcessInfo.processInfo.endActivity(token)
     }
-    if wasRunning {
+    if shouldTearDown {
       try? pipe.__abort(with: .asynchronous)
       interface.destroy()
+    }
+  }
+
+  private func handleTransportFailure(_ status: IOReturn) {
+    let shouldNotify: Bool = lock.withLock {
+      guard isRunning, !isDestroyed else { return false }
+      isRunning = false
+      return true
+    }
+    if shouldNotify {
+      onDisconnect(status)
     }
   }
 
@@ -347,32 +406,18 @@ public final class XUSBReader: @unchecked Sendable {
       } else if status == kIOReturnAborted {
         return
       } else {
-        let shouldNotify: Bool = self.lock.withLock {
-          guard self.isRunning else { return false }
-          self.isRunning = false
-          return true
-        }
-        if shouldNotify {
-          self.onDisconnect(status)
-        }
+        self.handleTransportFailure(status)
       }
     }
   }
 
   private func requeueIfRunning(_ buffer: NSMutableData) {
-    let active = lock.withLock { isRunning }
+    let active = lock.withLock { isRunning && !isDestroyed }
     guard active else { return }
     do {
       try enqueue(buffer)
     } catch {
-      let shouldNotify: Bool = lock.withLock {
-        guard isRunning else { return false }
-        isRunning = false
-        return true
-      }
-      if shouldNotify {
-        onDisconnect(kIOReturnError)
-      }
+      handleTransportFailure(kIOReturnError)
     }
   }
 

@@ -39,7 +39,16 @@ public enum SharedMemoryLayout {
   public static let wineConnectedMaskOffset: Int = headerSize + slotWineFeedbackOffset
   public static let wineHeartbeatOffset: Int = headerSize + slotSize + slotWineFeedbackOffset
 
+  /// Host -> DLL heartbeat stored in the otherwise unused `slots[2].wineFeedback` field.
+  public static let hostHeartbeatOffset: Int =
+    headerSize + (2 * slotSize) + slotWineFeedbackOffset
+  /// Host -> DLL routing reset epoch stored in the otherwise unused `slots[3].wineFeedback` field.
+  public static let slotResetEpochOffset: Int =
+    headerSize + (3 * slotSize) + slotWineFeedbackOffset
+
   public static let winePriorityFlag: UInt32 = 0x0000_0001
+  /// `0` keeps sticky/default assignment; `1` restores dynamic auto-reassignment.
+  public static let autoReassignFlag: UInt32 = 0x0000_0002
   public static let routeAuto: UInt32 = 0
   public static let routeNone: UInt32 = 1
   public static let routeSHM: UInt32 = 2
@@ -190,6 +199,60 @@ public final class SharedMemoryBridge: @unchecked Sendable {
     )
     OSMemoryBarrier()
     lock.unlock()
+  }
+
+  /// Advances the host liveness heartbeat, wrapping `UInt32.max` back to `1` so `0` always
+  /// means "the host has not published a heartbeat yet".
+  public func bumpHostHeartbeat() {
+    lock.lock()
+    let current = basePointer.load(
+      fromByteOffset: SharedMemoryLayout.hostHeartbeatOffset,
+      as: UInt32.self
+    ).littleEndian
+    let next = current == UInt32.max ? UInt32(1) : current &+ 1
+    basePointer.storeBytes(
+      of: next.littleEndian,
+      toByteOffset: SharedMemoryLayout.hostHeartbeatOffset,
+      as: UInt32.self
+    )
+    OSMemoryBarrier()
+    lock.unlock()
+  }
+
+  public func readHostHeartbeat() -> UInt32 {
+    lock.lock()
+    defer { lock.unlock() }
+    OSMemoryBarrier()
+    return basePointer.load(
+      fromByteOffset: SharedMemoryLayout.hostHeartbeatOffset,
+      as: UInt32.self
+    ).littleEndian
+  }
+
+  /// Signals the Windows bridge to drop its sticky assignment latch.
+  public func bumpSlotResetEpoch() {
+    lock.lock()
+    let current = basePointer.load(
+      fromByteOffset: SharedMemoryLayout.slotResetEpochOffset,
+      as: UInt32.self
+    ).littleEndian
+    basePointer.storeBytes(
+      of: (current &+ 1).littleEndian,
+      toByteOffset: SharedMemoryLayout.slotResetEpochOffset,
+      as: UInt32.self
+    )
+    OSMemoryBarrier()
+    lock.unlock()
+  }
+
+  public func readSlotResetEpoch() -> UInt32 {
+    lock.lock()
+    defer { lock.unlock() }
+    OSMemoryBarrier()
+    return basePointer.load(
+      fromByteOffset: SharedMemoryLayout.slotResetEpochOffset,
+      as: UInt32.self
+    ).littleEndian
   }
 
   /// Returns nil for an out-of-range slot or an unknown raw route kind.

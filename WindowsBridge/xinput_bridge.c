@@ -15,6 +15,7 @@
 #ifdef MXIP_HOST_TEST
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 typedef uint32_t DWORD;
 #else
 #define WIN32_LEAN_AND_MEAN
@@ -29,6 +30,10 @@ typedef uint32_t DWORD;
 #define MXIP_SHM_PATH  "Z:\\tmp\\macxinput.shm"
 
 #define MXIP_FLAG_WINE_PRIORITY 0x00000001U
+#define MXIP_FLAG_AUTO_REASSIGN 0x00000002U
+
+/* Host heartbeat is written by MacXInput into slots[2].wineFeedback. */
+#define MXIP_HOST_HEARTBEAT_TIMEOUT_MS 3000ULL
 
 #define MXIP_ROUTE_AUTO  0U
 #define MXIP_ROUTE_NONE  1U
@@ -86,6 +91,90 @@ static MXSlotRoute make_slot_route(int target, DWORD index) {
     route.target = target;
     route.index = index;
     return route;
+}
+
+/*
+ * Host liveness tracker. `hostHeartbeat == 0` means the host has not started publishing
+ * a heartbeat yet, so legacy writers stay "alive" forever. Once a non-zero value has been
+ * observed, the host must keep advancing it at least every 3000 ms.
+ */
+typedef struct {
+    uint32_t lastHeartbeat;
+    uint64_t lastChangeMs;
+    int      seenNonZero;
+} MXHostHeartbeatTracker;
+
+static int is_host_heartbeat_alive(
+    MXHostHeartbeatTracker *tracker,
+    uint32_t currentHeartbeat,
+    uint64_t nowMs
+) {
+    if (tracker == NULL) {
+        return 1;
+    }
+
+    if (currentHeartbeat == 0) {
+        if (!tracker->seenNonZero) {
+            return 1;
+        }
+        if (nowMs < tracker->lastChangeMs) {
+            return 1;
+        }
+        /* Survive the brief window where a restarted host has just memset the file. */
+        return (nowMs - tracker->lastChangeMs) < MXIP_HOST_HEARTBEAT_TIMEOUT_MS;
+    }
+
+    if (!tracker->seenNonZero) {
+        tracker->seenNonZero = 1;
+        tracker->lastHeartbeat = currentHeartbeat;
+        tracker->lastChangeMs = nowMs;
+        return 1;
+    }
+
+    if (currentHeartbeat != tracker->lastHeartbeat) {
+        tracker->lastHeartbeat = currentHeartbeat;
+        tracker->lastChangeMs = nowMs;
+        return 1;
+    }
+
+    if (nowMs < tracker->lastChangeMs) {
+        return 1;
+    }
+    return (nowMs - tracker->lastChangeMs) < MXIP_HOST_HEARTBEAT_TIMEOUT_MS;
+}
+
+/*
+ * Sticky per-player latch. It remembers which SHM/Wine source owned each game-facing player
+ * slot so an unplugged controller keeps its slot reserved until the routing epoch changes.
+ */
+typedef struct {
+    int      initialized;
+    uint32_t resetEpoch;
+    uint32_t lastFlags;
+    uint8_t  latched[MXIP_MAX_SLOTS];
+    uint8_t  latchTarget[MXIP_MAX_SLOTS];
+    DWORD    latchIndex[MXIP_MAX_SLOTS];
+} MXSlotStickyState;
+
+static int route_spec_is_auto(uint32_t spec) {
+    return (spec & MXIP_ROUTE_KIND_MASK) == MXIP_ROUTE_AUTO;
+}
+
+static void clear_sticky_conflict(
+    MXSlotStickyState *state,
+    DWORD count,
+    DWORD keepSlot,
+    int target,
+    DWORD index
+) {
+    for (DWORD q = 0; q < count; ++q) {
+        if (q == keepSlot || !state->latched[q]) {
+            continue;
+        }
+        if (state->latchTarget[q] == target && state->latchIndex[q] == index) {
+            state->latched[q] = 0;
+        }
+    }
 }
 
 static DWORD first_unused_wine(
@@ -246,6 +335,154 @@ static MXSlotRoute resolve_slot_route_ex(
     return routes[dwUserIndex];
 }
 
+/*
+ * Sticky resolver used while `MXIP_FLAG_AUTO_REASSIGN` is off (the default).
+ *
+ * The latch keeps a disconnected source pinned to its player slot. New sources fill only the
+ * remaining unlatched AUTO slots, and never reuse a slot belonging to a reserved source.
+ */
+static MXSlotRoute resolve_slot_route_sticky(
+    MXSlotStickyState *state,
+    DWORD dwUserIndex,
+    const uint32_t *connected,
+    const uint32_t *routeSpecs,
+    DWORD slotCount,
+    uint32_t flags,
+    uint32_t wineMask,
+    uint32_t resetEpoch
+) {
+    MXSlotRoute routes[MXIP_MAX_SLOTS];
+    uint8_t usedShm[MXIP_MAX_SLOTS] = {0, 0, 0, 0};
+    uint8_t usedWine[MXIP_MAX_SLOTS] = {0, 0, 0, 0};
+    DWORD count = slotCount < MXIP_MAX_SLOTS ? slotCount : MXIP_MAX_SLOTS;
+
+    if (state == NULL) {
+        return resolve_slot_route_ex(
+            dwUserIndex, connected, routeSpecs, slotCount, flags, wineMask
+        );
+    }
+
+    /* Dynamic mode restores the historical promotion/shift behavior immediately. */
+    if ((flags & MXIP_FLAG_AUTO_REASSIGN) != 0) {
+        state->initialized = 0;
+        state->lastFlags = flags;
+        memset(state->latched, 0, sizeof(state->latched));
+        return resolve_slot_route_ex(
+            dwUserIndex, connected, routeSpecs, slotCount, flags, wineMask
+        );
+    }
+
+    if (connected == NULL) {
+        state->initialized = 0;
+        return make_slot_route(MXIP_TARGET_WINE, dwUserIndex);
+    }
+    if (dwUserIndex >= slotCount || dwUserIndex >= count) {
+        return make_slot_route(MXIP_TARGET_NONE, dwUserIndex);
+    }
+
+    int reset = !state->initialized || state->resetEpoch != resetEpoch ||
+        ((state->lastFlags & MXIP_FLAG_AUTO_REASSIGN) != 0);
+    state->lastFlags = flags;
+    if (reset) {
+        memset(state->latched, 0, sizeof(state->latched));
+        memset(state->latchTarget, 0, sizeof(state->latchTarget));
+        memset(state->latchIndex, 0, sizeof(state->latchIndex));
+        state->initialized = 1;
+        state->resetEpoch = resetEpoch;
+    }
+
+    for (DWORD p = 0; p < count; ++p) {
+        routes[p] = make_slot_route(MXIP_TARGET_NONE, p);
+    }
+
+    /* Pass 1: explicit routes always win and evict conflicting stale latches. */
+    if (routeSpecs != NULL) {
+        for (DWORD p = 0; p < count; ++p) {
+            uint32_t spec = routeSpecs[p];
+            uint32_t kind = spec & MXIP_ROUTE_KIND_MASK;
+            DWORD source = spec >> 8;
+            if (route_spec_is_auto(spec)) {
+                continue;
+            }
+            state->latched[p] = 0;
+            if (kind == MXIP_ROUTE_SHM && source < count) {
+                routes[p] = make_slot_route(MXIP_TARGET_SHM, source);
+                usedShm[source] = 1;
+                clear_sticky_conflict(
+                    state, count, p, MXIP_TARGET_SHM, source
+                );
+            } else if (kind == MXIP_ROUTE_WINE && source < count) {
+                routes[p] = make_slot_route(MXIP_TARGET_WINE, source);
+                usedWine[source] = 1;
+                clear_sticky_conflict(
+                    state, count, p, MXIP_TARGET_WINE, source
+                );
+            }
+        }
+    }
+
+    /* Pass 2: preserve latched AUTO slots even when their source is currently disconnected. */
+    for (DWORD p = 0; p < count; ++p) {
+        if (routeSpecs != NULL && !route_spec_is_auto(routeSpecs[p])) {
+            continue;
+        }
+        if (!state->latched[p]) {
+            continue;
+        }
+        int target = state->latchTarget[p];
+        DWORD index = state->latchIndex[p];
+        if (target == MXIP_TARGET_SHM && index < count && !usedShm[index]) {
+            routes[p] = make_slot_route(MXIP_TARGET_SHM, index);
+            usedShm[index] = 1;
+        } else if (target == MXIP_TARGET_WINE && index < count && !usedWine[index]) {
+            routes[p] = make_slot_route(MXIP_TARGET_WINE, index);
+            usedWine[index] = 1;
+        } else {
+            state->latched[p] = 0;
+        }
+    }
+
+    /* Pass 3: only currently connected, unused sources may fill unlatched AUTO slots. */
+    for (DWORD p = 0; p < count; ++p) {
+        if (routeSpecs != NULL && !route_spec_is_auto(routeSpecs[p])) {
+            continue;
+        }
+        if (routes[p].target != MXIP_TARGET_NONE || state->latched[p]) {
+            continue;
+        }
+
+        DWORD chosenShm = count;
+        DWORD chosenWine = count;
+        if ((flags & MXIP_FLAG_WINE_PRIORITY) == 0) {
+            chosenShm = first_unused_connected_shm(connected, usedShm, count);
+            if (chosenShm >= count) {
+                chosenWine = first_unused_wine(usedWine, count, wineMask, 1);
+            }
+        } else {
+            chosenWine = first_unused_wine(usedWine, count, wineMask, 1);
+            if (chosenWine >= count) {
+                chosenShm = first_unused_connected_shm(connected, usedShm, count);
+            }
+        }
+
+        if (chosenShm < count) {
+            routes[p] = make_slot_route(MXIP_TARGET_SHM, chosenShm);
+            usedShm[chosenShm] = 1;
+            state->latched[p] = 1;
+            state->latchTarget[p] = MXIP_TARGET_SHM;
+            state->latchIndex[p] = chosenShm;
+        } else if (chosenWine < count) {
+            routes[p] = make_slot_route(MXIP_TARGET_WINE, chosenWine);
+            usedWine[chosenWine] = 1;
+            state->latched[p] = 1;
+            state->latchTarget[p] = MXIP_TARGET_WINE;
+            state->latchIndex[p] = chosenWine;
+        }
+    }
+
+    return routes[dwUserIndex];
+}
+
 /* Legacy AUTO routing is the new resolver with no explicit metadata. */
 static MXSlotRoute resolve_slot_route(
     DWORD dwUserIndex,
@@ -338,6 +575,12 @@ static volatile uint32_t  g_wineConnectedMask = 0;
 static ULONGLONG          g_lastWineProbe = 0;
 static BOOL               g_wineProbePerformed = FALSE;
 static volatile LONG      g_wineProbeInProgress = 0;
+
+/* Sticky routing state and host heartbeat tracking, guarded by g_stateLock. */
+static CRITICAL_SECTION   g_stateLock;
+static BOOL               g_stateLockInitialized = FALSE;
+static MXSlotStickyState  g_stickyState;
+static MXHostHeartbeatTracker g_hostHeartbeat;
 
 static BOOL try_map_shared_memory(BOOL writable) {
     DWORD access = GENERIC_READ | (writable ? GENERIC_WRITE : 0);
@@ -536,8 +779,28 @@ static void probe_wine_slots(void) {
     __atomic_store_n(&g_wineProbeInProgress, 0, __ATOMIC_RELEASE);
 }
 
-static MXSlotRoute resolve_slot(DWORD dwUserIndex) {
+static BOOL host_heartbeat_alive_locked(void) {
+    uint32_t heartbeat = __atomic_load_n(
+        &g_shm->slots[2].wineFeedback, __ATOMIC_ACQUIRE
+    );
+    return is_host_heartbeat_alive(&g_hostHeartbeat, heartbeat, GetTickCount64()) ? TRUE : FALSE;
+}
+
+static BOOL host_heartbeat_alive(void) {
     if (g_shm == NULL) {
+        return TRUE;
+    }
+    if (!g_stateLockInitialized) {
+        return TRUE;
+    }
+    EnterCriticalSection(&g_stateLock);
+    BOOL alive = host_heartbeat_alive_locked();
+    LeaveCriticalSection(&g_stateLock);
+    return alive;
+}
+
+static MXSlotRoute resolve_slot(DWORD dwUserIndex) {
+    if (g_shm == NULL || !g_stateLockInitialized) {
         return resolve_slot_route(dwUserIndex, NULL, 0);
     }
 
@@ -545,20 +808,43 @@ static MXSlotRoute resolve_slot(DWORD dwUserIndex) {
 
     uint32_t connected[MXIP_MAX_SLOTS];
     uint32_t routeSpecs[MXIP_MAX_SLOTS];
+    MXSlotRoute route;
+
+    EnterCriticalSection(&g_stateLock);
+    BOOL alive = host_heartbeat_alive_locked();
     for (DWORD i = 0; i < MXIP_MAX_SLOTS; ++i) {
-        connected[i] = __atomic_load_n(&g_shm->slots[i].connected, __ATOMIC_ACQUIRE);
+        connected[i] = alive
+            ? __atomic_load_n(&g_shm->slots[i].connected, __ATOMIC_ACQUIRE)
+            : 0;
         routeSpecs[i] = __atomic_load_n(&g_shm->slots[i].routeSpec, __ATOMIC_ACQUIRE);
     }
     uint32_t flags = __atomic_load_n(&g_shm->header.flags, __ATOMIC_ACQUIRE);
     uint32_t wineMask = __atomic_load_n(&g_wineConnectedMask, __ATOMIC_ACQUIRE);
-    return resolve_slot_route_ex(
-        dwUserIndex, connected, routeSpecs, MXIP_MAX_SLOTS, flags, wineMask
+    uint32_t resetEpoch = __atomic_load_n(
+        &g_shm->slots[3].wineFeedback, __ATOMIC_ACQUIRE
     );
+    route = resolve_slot_route_sticky(
+        &g_stickyState,
+        dwUserIndex,
+        connected,
+        routeSpecs,
+        MXIP_MAX_SLOTS,
+        flags,
+        wineMask,
+        resetEpoch
+    );
+    LeaveCriticalSection(&g_stateLock);
+    return route;
 }
 
 static BOOL shm_slot_is_connected(DWORD slotIndex) {
-    return g_shm != NULL && slotIndex < MXIP_MAX_SLOTS &&
-        __atomic_load_n(&g_shm->slots[slotIndex].connected, __ATOMIC_ACQUIRE) != 0;
+    if (g_shm == NULL || slotIndex >= MXIP_MAX_SLOTS) {
+        return FALSE;
+    }
+    if (!host_heartbeat_alive()) {
+        return FALSE;
+    }
+    return __atomic_load_n(&g_shm->slots[slotIndex].connected, __ATOMIC_ACQUIRE) != 0;
 }
 
 static DWORD read_shm_slot(DWORD slotIndex, MX_XINPUT_STATE *pState, BOOL includeGuide) {
@@ -569,6 +855,9 @@ static DWORD read_shm_slot(DWORD slotIndex, MX_XINPUT_STATE *pState, BOOL includ
         return ERROR_DEVICE_NOT_CONNECTED;
     }
     if (g_shm == NULL) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    if (!host_heartbeat_alive()) {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
 
@@ -864,6 +1153,10 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
         DisableThreadLibraryCalls(hinstDLL);
         InitializeCriticalSection(&g_initLock);
         g_lockInitialized = TRUE;
+        InitializeCriticalSection(&g_stateLock);
+        g_stateLockInitialized = TRUE;
+        memset(&g_stickyState, 0, sizeof(g_stickyState));
+        memset(&g_hostHeartbeat, 0, sizeof(g_hostHeartbeat));
     } else if (fdwReason == DLL_PROCESS_DETACH) {
         /* Do not call FreeLibrary here: DllMain runs under the loader lock. */
         g_fallbackModule = NULL;
@@ -885,6 +1178,12 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
             CloseHandle(g_file);
             g_file = INVALID_HANDLE_VALUE;
         }
+        if (g_stateLockInitialized) {
+            DeleteCriticalSection(&g_stateLock);
+            g_stateLockInitialized = FALSE;
+        }
+        memset(&g_stickyState, 0, sizeof(g_stickyState));
+        memset(&g_hostHeartbeat, 0, sizeof(g_hostHeartbeat));
         if (g_lockInitialized) {
             DeleteCriticalSection(&g_initLock);
             g_lockInitialized = FALSE;

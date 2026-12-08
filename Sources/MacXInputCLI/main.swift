@@ -89,6 +89,7 @@ enum MacXInputMain {
     let device = devices[index]
 
     let output: any XInputOutput
+    var heartbeatBridge: SharedMemoryBridge?
     switch mode {
     case .monitor:
       output = ConsoleMonitorOutput()
@@ -115,6 +116,8 @@ enum MacXInputMain {
     case .bridge(let slot):
       do {
         let bridge = try SharedMemoryBridge()
+        bridge.bumpHostHeartbeat()
+        heartbeatBridge = bridge
         output = SharedMemoryOutput(bridge: bridge, slot: slot)
         print("Shared memory bridge active at \(SharedMemoryLayout.defaultPath) (slot \(slot)).")
       } catch {
@@ -135,6 +138,18 @@ enum MacXInputMain {
     let sigTermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: signalQueue)
     sigTermSource.setEventHandler { stopSemaphore.signal() }
     sigTermSource.resume()
+
+    var heartbeatTimer: DispatchSourceTimer?
+    if let heartbeatBridge {
+      let timer = DispatchSource.makeTimerSource(queue: signalQueue)
+      timer.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(500))
+      timer.setEventHandler {
+        heartbeatBridge.bumpHostHeartbeat()
+      }
+      timer.resume()
+      heartbeatTimer = timer
+    }
+    defer { heartbeatTimer?.cancel() }
 
     do {
       let reader = try XUSBReader(

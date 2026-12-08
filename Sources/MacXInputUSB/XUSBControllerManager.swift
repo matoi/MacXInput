@@ -29,6 +29,48 @@ public enum OutputMode: String, Codable, Sendable, Equatable {
   case crossoverXInput
 }
 
+/// Pure inactivity tracker used to auto-reset sticky slots when a Wine session ends.
+///
+/// A session becomes "active" once the DLL heartbeat is non-zero and changes. It becomes
+/// inactive when the heartbeat has stayed unchanged for `inactivityThreshold` seconds, which
+/// yields exactly one reset event per session.
+public struct WineSessionActivityTracker: Equatable, Sendable {
+  public let inactivityThreshold: TimeInterval
+
+  private var lastHeartbeat: UInt32?
+  private var lastChange: Date?
+  private var sessionObservedActive = false
+  private var didResetForSession = false
+
+  public init(inactivityThreshold: TimeInterval = 3.0) {
+    self.inactivityThreshold = inactivityThreshold
+  }
+
+  /// Returns `true` on the single tick that transitions an active session to inactive.
+  public mutating func observe(heartbeat: UInt32, now: Date) -> Bool {
+    if lastHeartbeat != heartbeat {
+      lastHeartbeat = heartbeat
+      lastChange = now
+      if heartbeat != 0 {
+        sessionObservedActive = true
+        didResetForSession = false
+      }
+      return false
+    }
+
+    guard sessionObservedActive,
+          !didResetForSession,
+          heartbeat != 0,
+          let lastChange
+    else { return false }
+
+    guard now.timeIntervalSince(lastChange) >= inactivityThreshold else { return false }
+    didResetForSession = true
+    sessionObservedActive = false
+    return true
+  }
+}
+
 /// Snapshot of a managed controller's state for UI display.
 public struct ManagedControllerSnapshot: Equatable, Sendable {
   public let id: ControllerID
@@ -70,6 +112,7 @@ public final class XUSBControllerManager: @unchecked Sendable {
     let output: any XInputOutput
     let reader: XUSBReader
     let playerSlot: Int?
+    let sessionToken: UInt64
     var individuallyEnabled: Bool
 
     init(
@@ -80,7 +123,8 @@ public final class XUSBControllerManager: @unchecked Sendable {
       reader: XUSBReader,
       enabledGate: OSAllocatedUnfairLock<Bool>,
       individuallyEnabled: Bool,
-      playerSlot: Int?
+      playerSlot: Int?,
+      sessionToken: UInt64
     ) {
       self.id = id
       self.device = device
@@ -90,6 +134,7 @@ public final class XUSBControllerManager: @unchecked Sendable {
       self.enabledGate = enabledGate
       self.individuallyEnabled = individuallyEnabled
       self.playerSlot = playerSlot
+      self.sessionToken = sessionToken
     }
   }
 
@@ -104,6 +149,7 @@ public final class XUSBControllerManager: @unchecked Sendable {
     var disabledDevices: [ControllerID: XUSBDeviceInfo] = [:]
     var disabledIDs: Set<ControllerID> = []
     var failedDevices: [ControllerID: (device: XUSBDeviceInfo, message: String)] = [:]
+    var nextSessionToken: UInt64 = 0
   }
 
   private let state: OSAllocatedUnfairLock<State>
@@ -113,6 +159,9 @@ public final class XUSBControllerManager: @unchecked Sendable {
   private let onChange: @Sendable ([ManagedControllerSnapshot], Bool) -> Void
   private var notificationPort: IONotificationPortRef?
   private var matchedIterator: io_iterator_t = 0
+  private var terminatedIterator: io_iterator_t = 0
+  private var maintenanceTimer: DispatchSourceTimer?
+  private var wineSessionTracker = WineSessionActivityTracker()
   private var isStarted = false
 
   public init(
@@ -149,6 +198,11 @@ public final class XUSBControllerManager: @unchecked Sendable {
     state.withLock { $0.settings.slotPriority }
   }
 
+  /// `false` (default) keeps player slots latched to controllers across disconnects.
+  public var autoReassignSlots: Bool {
+    state.withLock { $0.settings.autoReassignSlots }
+  }
+
   public func playerSlotRoute(for playerSlot: Int) -> PlayerSlotRoute {
     state.withLock { $0.settings.playerSlotRoute(forPlayerSlot: playerSlot) }
   }
@@ -182,6 +236,7 @@ public final class XUSBControllerManager: @unchecked Sendable {
       guard !isStarted else { return }
       isStarted = true
       ensureSharedMemoryBridgeIfNeeded()
+      startMaintenanceTimer()
 
       guard let port = IONotificationPortCreate(kIOMainPortDefault) else {
         scanAndAttach()
@@ -215,6 +270,22 @@ public final class XUSBControllerManager: @unchecked Sendable {
       if kr == KERN_SUCCESS {
         drainIterator(matchedIterator)
       }
+
+      // Terminated notifications prune unplugged `disabledDevices`/`failedDevices` immediately
+      // and detach active slots even if the USB transfer pipeline only reported `kIOReturnAborted`.
+      if let terminatedMatching = IOServiceMatching("IOUSBHostInterface") {
+        let terminatedKR = IOServiceAddMatchingNotification(
+          port,
+          kIOTerminatedNotification,
+          terminatedMatching,
+          callback,
+          refcon,
+          &terminatedIterator
+        )
+        if terminatedKR == KERN_SUCCESS {
+          drainIterator(terminatedIterator)
+        }
+      }
       scanAndAttach()
     }
   }
@@ -225,9 +296,17 @@ public final class XUSBControllerManager: @unchecked Sendable {
       guard isStarted else { return }
       isStarted = false
 
+      maintenanceTimer?.cancel()
+      maintenanceTimer = nil
+      wineSessionTracker = WineSessionActivityTracker()
+
       if matchedIterator != 0 {
         IOObjectRelease(matchedIterator)
         matchedIterator = 0
+      }
+      if terminatedIterator != 0 {
+        IOObjectRelease(terminatedIterator)
+        terminatedIterator = 0
       }
       if let port = notificationPort {
         IONotificationPortDestroy(port)
@@ -247,6 +326,30 @@ public final class XUSBControllerManager: @unchecked Sendable {
       for slot in activeSlots {
         detach(slot)
       }
+    }
+  }
+
+  private func startMaintenanceTimer() {
+    guard maintenanceTimer == nil else { return }
+    let timer = DispatchSource.makeTimerSource(queue: hotplugQueue)
+    timer.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(500))
+    timer.setEventHandler { [weak self] in
+      self?.runMaintenanceTick()
+    }
+    maintenanceTimer = timer
+    timer.resume()
+  }
+
+  private func runMaintenanceTick() {
+    let now = Date()
+    let heartbeat: UInt32? = state.withLock { current in
+      guard let bridge = current.sharedMemory else { return nil }
+      bridge.bumpHostHeartbeat()
+      return bridge.wineFeedback().heartbeat
+    }
+    guard let heartbeat else { return }
+    if wineSessionTracker.observe(heartbeat: heartbeat, now: now) {
+      performResetAutoSlots()
     }
   }
 
@@ -407,6 +510,7 @@ public final class XUSBControllerManager: @unchecked Sendable {
       guard let self else { return }
       let settingsToSave = self.state.withLock { current in
         current.settings.slotPriority = priority
+        current.sharedMemory?.bumpSlotResetEpoch()
         Self.synchronizeSharedMemoryRoutingLocked(&current)
         return current.settings
       }
@@ -415,12 +519,63 @@ public final class XUSBControllerManager: @unchecked Sendable {
     }
   }
 
+  /// Enables/disables dynamic player-slot reassignment (default: sticky/off).
+  public func setAutoReassignSlots(_ enabled: Bool) {
+    hotplugQueue.async { [weak self] in
+      guard let self else { return }
+      let settingsToSave = self.state.withLock { current in
+        let wasEnabled = current.settings.autoReassignSlots
+        current.settings.autoReassignSlots = enabled
+        if enabled {
+          current.playerSlots.clearAllReservations()
+        } else if wasEnabled {
+          // Rebuild ownership from active controllers so upcoming disconnects stay sticky.
+          Self.rebuildStickyReservationsLocked(&current)
+        }
+        current.sharedMemory?.bumpSlotResetEpoch()
+        Self.synchronizeSharedMemoryRoutingLocked(&current)
+        return current.settings
+      }
+      try? settingsToSave.save(to: self.settingsURL)
+      self.notifyChange()
+    }
+  }
+
+  /// Replaces sticky reservations with the current active crossover assignments.
+  private static func rebuildStickyReservationsLocked(_ current: inout State) {
+    var activeOwners: [Int: String] = [:]
+    for slot in current.slots.values where slot.mode == .crossoverXInput {
+      if let playerSlot = slot.playerSlot {
+        activeOwners[playerSlot] = slot.device.persistenceKey
+      }
+    }
+    current.playerSlots.replaceReservations(activeOwners)
+  }
+
+  /// Clears reservations for disconnected controllers, keeping active controllers on their slots.
+  public func resetAutoSlots() {
+    hotplugQueue.async { [weak self] in
+      self?.performResetAutoSlots()
+    }
+  }
+
+  private func performResetAutoSlots() {
+    state.withLock { current in
+      current.playerSlots.clearDisconnectedReservations()
+      current.sharedMemory?.bumpSlotResetEpoch()
+      Self.synchronizeSharedMemoryRoutingLocked(&current)
+    }
+    notifyChange()
+  }
+
   /// Assigns Auto, None, a MacXInput controller, or a Wine native index to P1...P4.
   public func setPlayerSlotRoute(_ route: PlayerSlotRoute, forPlayerSlot playerSlot: Int) {
     hotplugQueue.async { [weak self] in
       guard let self else { return }
       let settingsToSave = self.state.withLock { current in
         current.settings.setPlayerSlotRoute(route, forPlayerSlot: playerSlot)
+        current.sharedMemory?.bumpSlotResetEpoch()
+        Self.synchronizeSharedMemoryRoutingLocked(&current)
         return current.settings
       }
       self.rebuildCrossoverControllers()
@@ -444,6 +599,8 @@ public final class XUSBControllerManager: @unchecked Sendable {
           preferredSlot,
           forPersistenceKey: device.persistenceKey
         )
+        current.sharedMemory?.bumpSlotResetEpoch()
+        Self.synchronizeSharedMemoryRoutingLocked(&current)
         return current.settings
       }
       guard let settingsToSave else { return }
@@ -488,6 +645,7 @@ public final class XUSBControllerManager: @unchecked Sendable {
     state.withLock { current in
       if current.sharedMemory == nil {
         current.sharedMemory = bridge
+        bridge.bumpHostHeartbeat()
       }
       Self.synchronizeSharedMemoryRoutingLocked(&current)
     }
@@ -501,9 +659,13 @@ public final class XUSBControllerManager: @unchecked Sendable {
 
   private static func synchronizeSharedMemoryRoutingLocked(_ current: inout State) {
     guard let bridge = current.sharedMemory else { return }
-    let flags = current.settings.slotPriority == .wineNativeFirst
-      ? SharedMemoryLayout.winePriorityFlag
-      : 0
+    var flags: UInt32 = 0
+    if current.settings.slotPriority == .wineNativeFirst {
+      flags |= SharedMemoryLayout.winePriorityFlag
+    }
+    if current.settings.autoReassignSlots {
+      flags |= SharedMemoryLayout.autoReassignFlag
+    }
     bridge.setFlags(flags)
 
     var sourceSlotByPersistenceKey: [String: Int] = [:]
@@ -545,7 +707,10 @@ public final class XUSBControllerManager: @unchecked Sendable {
       for slot in targets {
         current.slots.removeValue(forKey: slot.id)
       }
-      current.playerSlots = PlayerSlotAllocator()
+      // Preserve sticky reservations so active/reconnecting devices keep their source slots.
+      current.playerSlots = PlayerSlotAllocator(
+        stickyReservations: current.playerSlots.stickyReservations
+      )
       return targets
     }
     for slot in removed {
@@ -580,10 +745,31 @@ public final class XUSBControllerManager: @unchecked Sendable {
     let discovered = XUSBDeviceDiscovery.listDevices()
     let discoveredIDs = Set(discovered.map(ControllerID.init(device:)))
 
-    // Prune stale entries for devices that were unplugged.
-    state.withLock { current in
+    // Prune stale entries and tear down sessions whose device vanished or whose reader
+    // already stopped (a rapid same-port unplug/replug re-attaches these below).
+    let staleSlots: [Slot] = state.withLock { current in
       current.failedDevices = current.failedDevices.filter { discoveredIDs.contains($0.key) }
       current.disabledDevices = current.disabledDevices.filter { discoveredIDs.contains($0.key) }
+      let staleIDs = current.slots.keys.filter { id in
+        guard let slot = current.slots[id] else { return false }
+        return !discoveredIDs.contains(id) || !slot.reader.isActive
+      }
+      var removed: [Slot] = []
+      for id in staleIDs {
+        guard let slot = current.slots.removeValue(forKey: id) else { continue }
+        current.failedDevices.removeValue(forKey: id)
+        if slot.mode == .crossoverXInput && !current.settings.autoReassignSlots {
+          // Sticky: the disconnected controller keeps its source slot reserved.
+          current.playerSlots.releaseLeavingReservation(id)
+        } else {
+          current.playerSlots.release(id)
+        }
+        removed.append(slot)
+      }
+      return removed
+    }
+    for slot in staleSlots {
+      detach(slot)
     }
 
     for device in discovered {
@@ -603,7 +789,8 @@ public final class XUSBControllerManager: @unchecked Sendable {
     let plan:
       (
         profile: KeyboardProfile, mode: OutputMode, globalEnabled: Bool,
-        individuallyEnabled: Bool, preferredSlot: Int?, existingBridge: SharedMemoryBridge?
+        individuallyEnabled: Bool, preferredSlot: Int?, sticky: Bool,
+        existingBridge: SharedMemoryBridge?
       ) = state.withLock { current in
         let mode = Self.resolveOutputMode(
           for: device,
@@ -621,6 +808,7 @@ public final class XUSBControllerManager: @unchecked Sendable {
           current.globalEnabled,
           individuallyEnabled,
           preferredSlot,
+          !current.settings.autoReassignSlots,
           current.sharedMemory
         )
       }
@@ -654,17 +842,29 @@ public final class XUSBControllerManager: @unchecked Sendable {
         }
 
         let assignment: (slot: Int?, displacedSlot: Slot?) = state.withLock { current in
-          let result = current.playerSlots.assign(
-            id,
-            mode: .crossoverXInput,
-            enabled: true,
-            preferredSlot: allowDisplace ? plan.preferredSlot : nil
-          )
+          let result: (slot: Int?, displacedID: ControllerID?)
+          if plan.sticky {
+            result = current.playerSlots.assignSticky(
+              id,
+              persistenceKey: device.persistenceKey,
+              mode: .crossoverXInput,
+              enabled: true,
+              allowDisplace: false
+            )
+          } else {
+            result = current.playerSlots.assign(
+              id,
+              mode: .crossoverXInput,
+              enabled: true,
+              preferredSlot: allowDisplace ? plan.preferredSlot : nil
+            )
+          }
           guard let slot = result.slot else {
             return (nil, nil)
           }
           if current.sharedMemory == nil {
             current.sharedMemory = bridge
+            bridge.bumpHostHeartbeat()
           }
           let displaced = result.displacedID.flatMap { current.slots.removeValue(forKey: $0) }
           return (slot, displaced)
@@ -683,6 +883,10 @@ public final class XUSBControllerManager: @unchecked Sendable {
 
       let effectiveEnabled = plan.globalEnabled && plan.individuallyEnabled
       let gate = OSAllocatedUnfairLock(initialState: effectiveEnabled)
+      let sessionToken: UInt64 = state.withLock { current in
+        current.nextSessionToken &+= 1
+        return current.nextSessionToken
+      }
 
       let reader = try XUSBReader(
         device: device,
@@ -691,7 +895,7 @@ public final class XUSBControllerManager: @unchecked Sendable {
           output.handle(state, timestamp: timestamp)
         },
         onDisconnect: { [weak self] _ in
-          self?.handleDisconnect(id: id)
+          self?.handleDisconnect(id: id, sessionToken: sessionToken)
         }
       )
 
@@ -703,7 +907,8 @@ public final class XUSBControllerManager: @unchecked Sendable {
         reader: reader,
         enabledGate: gate,
         individuallyEnabled: plan.individuallyEnabled,
-        playerSlot: assignedPlayerSlot
+        playerSlot: assignedPlayerSlot,
+        sessionToken: sessionToken
       )
       try reader.start(pipelineDepth: 4)
       state.withLock { current in
@@ -718,7 +923,12 @@ public final class XUSBControllerManager: @unchecked Sendable {
     } catch {
       createdOutput?.releaseAll()
       state.withLock { current in
-        current.playerSlots.release(id)
+        if plan.sticky {
+          // A failed (re)attach keeps the sticky reservation for the next attempt.
+          current.playerSlots.releaseLeavingReservation(id)
+        } else {
+          current.playerSlots.release(id)
+        }
         if current.playerSlots.usedSlots.isEmpty && !self.keepSharedMemoryAlive {
           current.sharedMemory = nil
         }
@@ -750,12 +960,22 @@ public final class XUSBControllerManager: @unchecked Sendable {
     }
   }
 
-  private func handleDisconnect(id: ControllerID) {
+  private func handleDisconnect(id: ControllerID, sessionToken: UInt64) {
     hotplugQueue.async { [weak self] in
       guard let self else { return }
       let removed: Slot? = self.state.withLock { current in
+        // Only remove the slot that belongs to the reader session reporting the disconnect.
+        // A rapid unplug/replug may already have replaced it with a newer session.
+        guard let slot = current.slots[id], slot.sessionToken == sessionToken else {
+          return nil
+        }
         current.failedDevices.removeValue(forKey: id)
-        current.playerSlots.release(id)
+        if slot.mode == .crossoverXInput && !current.settings.autoReassignSlots {
+          // Keep the sticky reservation so the same physical controller reclaims its slot.
+          current.playerSlots.releaseLeavingReservation(id)
+        } else {
+          current.playerSlots.release(id)
+        }
         return current.slots.removeValue(forKey: id)
       }
       if let removed {
