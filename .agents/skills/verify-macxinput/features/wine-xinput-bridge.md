@@ -6,8 +6,9 @@
 - **PE エクスポートテーブル整合性**: 9 つの XInput API（`XInputEnable`, `XInputGetState`, `XInputSetState`, `XInputGetCapabilities`, `XInputGetDSoundAudioDeviceGuids`, `XInputGetBatteryInformation`, `XInputGetKeystroke`, `XInputGetAudioDeviceIds`, および Ordinal 100 の `XInputGetStateEx`）が欠落なくエクスポートされること
 - **ボトル管理スクリプト (`Scripts/install-wine-dll.sh`)**:
   - `list --bottles-dir <dir>`: `drive_c/windows/system32` を持つボトルを列挙
-  - `install <bottle> --bottles-dir <dir>`: 既存 DLL は `.macxinput.bak` へ退避、元々無かった DLL は `.macxinput.absent` マーカーを作成し、3 DLL を配置。`user.reg` の `[Software\\Wine\\DllOverrides]` に 3 エントリを `"native,builtin"` で追加（既存エントリ例 `"d3d11"` を保持）
-  - `uninstall <bottle> --bottles-dir <dir>`: `.macxinput.bak` から元 DLL を復元、`.macxinput.absent` の DLL とマーカーを削除、`user.reg` から xinput エントリのみ除去（他エントリを保持）
+  - `install (<bottle> | --all) --bottles-dir <dir>`: 既存 DLL は `.macxinput.bak` へ退避、元々無かった DLL は `.macxinput.absent` マーカーを作成し、3 DLL を配置。`user.reg` の `[Software\\Wine\\DllOverrides]` に 3 エントリを `"native,builtin"` で追加（既存エントリ例 `"d3d11"` を保持）。`--all` 指定時はディレクトリ内の全ボトルへ一括導入（0 件またはディレクトリ不在時は exit `1`）
+  - `uninstall (<bottle> | --all) --bottles-dir <dir>`: `.macxinput.bak` から元 DLL を復元、`.macxinput.absent` の DLL とマーカーを削除、`user.reg` から xinput エントリのみ除去（他エントリを保持）。`--all` 指定時は導入済みボトルのみ安全に解除し未導入ボトルは変更しない（導入済み 0 件なら exit `0`）
+  - `status [<bottle>] --bottles-dir <dir>`: 導入済みボトルの DLL ハッシュ・フォールバック・`user.reg` を検査（正常 exit `0` / 異常 exit `1` / 引数不正 exit `2`）
 
 ## How to get to it (user POV)
 

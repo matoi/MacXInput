@@ -464,6 +464,160 @@ STATUS_INVALID_RC=$?
 set -e
 [[ "${STATUS_INVALID_RC}" -eq 2 ]]
 
-record "  PASS: bottle install/status/uninstall, fallback symlink, metadata, anomaly detection (log: bottle-e2e.log)"
+# Bulk --all install/uninstall E2E (equivalence classes & boundary cases)
+ALL_BOTTLES_DIR="${TMP_BOTTLES}/bulk-bottles"
+mkdir -p "${ALL_BOTTLES_DIR}/AlphaBottle/drive_c/windows/system32"
+mkdir -p "${ALL_BOTTLES_DIR}/Space Bottle/drive_c/windows/system32"
+mkdir -p "${ALL_BOTTLES_DIR}/NotABottle/some_dir"
+printf "NOT_A_BOTTLE" > "${ALL_BOTTLES_DIR}/plain-file.txt"
+printf "ALPHA_ORIG_14" > "${ALL_BOTTLES_DIR}/AlphaBottle/drive_c/windows/system32/xinput1_4.dll"
+printf "SPACE_ORIG_14" > "${ALL_BOTTLES_DIR}/Space Bottle/drive_c/windows/system32/xinput1_4.dll"
+cat > "${ALL_BOTTLES_DIR}/AlphaBottle/user.reg" << 'EOF'
+WINE REGISTRY Version 2
+
+[Software\\Wine\\DllOverrides] 1700000000
+"d3d11"="native,builtin"
+EOF
+cat > "${ALL_BOTTLES_DIR}/Space Bottle/user.reg" << 'EOF'
+WINE REGISTRY Version 2
+
+[Software\\Wine\\DllOverrides] 1700000000
+"dxgi"="native,builtin"
+EOF
+
+# Invalid --all argument combinations (all must exit 2 and leave bottles unmodified)
+for bad_cmd in \
+  "install AlphaBottle --all" \
+  "install --all AlphaBottle" \
+  "uninstall AlphaBottle --all" \
+  "list --all" \
+  "status --all" \
+  "install" \
+  "uninstall" \
+  "install --all --crossover-xinput /does/not/exist/xinput1_4.dll"; do
+  set +e
+  # shellcheck disable=SC2086
+  "${ROOT_DIR}/Scripts/install-wine-dll.sh" ${bad_cmd} --bottles-dir "${ALL_BOTTLES_DIR}" \
+    >> "${EVIDENCE_DIR}/bulk-all.log" 2>&1
+  BAD_RC=$?
+  set -e
+  if [[ "${BAD_RC}" -ne 2 ]]; then
+    echo "Expected exit code 2 for '${bad_cmd}', got ${BAD_RC}" >&2
+    exit 1
+  fi
+done
+[[ "$(cat "${ALL_BOTTLES_DIR}/AlphaBottle/drive_c/windows/system32/xinput1_4.dll")" == "ALPHA_ORIG_14" ]]
+
+# Missing bottles directory must exit 1 for both install --all and uninstall --all
+for missing_cmd in "install --all" "uninstall --all"; do
+  set +e
+  # shellcheck disable=SC2086
+  "${ROOT_DIR}/Scripts/install-wine-dll.sh" ${missing_cmd} --bottles-dir "${TMP_BOTTLES}/does-not-exist" \
+    >> "${EVIDENCE_DIR}/bulk-all.log" 2>&1
+  MISSING_DIR_RC=$?
+  set -e
+  if [[ "${MISSING_DIR_RC}" -ne 1 ]]; then
+    echo "Expected exit code 1 for '${missing_cmd}' on missing dir, got ${MISSING_DIR_RC}" >&2
+    exit 1
+  fi
+done
+
+# Empty (0 valid bottles) directory: install --all exits 1, uninstall --all exits 0
+EMPTY_BOTTLES_DIR="${TMP_BOTTLES}/empty-bottles"
+mkdir -p "${EMPTY_BOTTLES_DIR}/NotABottle"
+set +e
+"${ROOT_DIR}/Scripts/install-wine-dll.sh" install --all --bottles-dir "${EMPTY_BOTTLES_DIR}" \
+  >> "${EVIDENCE_DIR}/bulk-all.log" 2>&1
+EMPTY_INSTALL_RC=$?
+set -e
+[[ "${EMPTY_INSTALL_RC}" -eq 1 ]]
+
+set +e
+"${ROOT_DIR}/Scripts/install-wine-dll.sh" uninstall --all --bottles-dir "${EMPTY_BOTTLES_DIR}" \
+  >> "${EVIDENCE_DIR}/bulk-all.log" 2>&1
+EMPTY_UNINSTALL_RC=$?
+set -e
+[[ "${EMPTY_UNINSTALL_RC}" -eq 0 ]]
+
+# install --all across multiple bottles (including space in name) + idempotent re-run
+{
+  echo "--- install --all (1st run) ---"
+  "${ROOT_DIR}/Scripts/install-wine-dll.sh" install --all \
+    --bottles-dir "${ALL_BOTTLES_DIR}" --crossover-xinput "${WINE_XINPUT}"
+  echo "--- install --all (2nd idempotent run) ---"
+  "${ROOT_DIR}/Scripts/install-wine-dll.sh" install --all \
+    --bottles-dir "${ALL_BOTTLES_DIR}" --crossover-xinput "${WINE_XINPUT}"
+} >> "${EVIDENCE_DIR}/bulk-all.log" 2>&1
+
+for bname in "AlphaBottle" "Space Bottle"; do
+  bsys="${ALL_BOTTLES_DIR}/${bname}/drive_c/windows/system32"
+  cmp -s "${ROOT_DIR}/.build/wine-dll/xinput1_4.dll" "${bsys}/xinput1_4.dll"
+  cmp -s "${ROOT_DIR}/.build/wine-dll/xinput1_3.dll" "${bsys}/xinput1_3.dll"
+  cmp -s "${ROOT_DIR}/.build/wine-dll/xinput9_1_0.dll" "${bsys}/xinput9_1_0.dll"
+  [[ -f "${bsys}/xinput1_3.dll.macxinput.absent" ]]
+  [[ -L "${bsys}/xinput1_4_wine.dll" ]]
+  [[ -f "${ALL_BOTTLES_DIR}/${bname}/.macxinput-bridge.json" ]]
+  grep -q '"xinput1_4"="native,builtin"' "${ALL_BOTTLES_DIR}/${bname}/user.reg"
+done
+[[ "$(cat "${ALL_BOTTLES_DIR}/AlphaBottle/drive_c/windows/system32/xinput1_4.dll.macxinput.bak")" == "ALPHA_ORIG_14" ]]
+[[ "$(cat "${ALL_BOTTLES_DIR}/Space Bottle/drive_c/windows/system32/xinput1_4.dll.macxinput.bak")" == "SPACE_ORIG_14" ]]
+[[ ! -e "${ALL_BOTTLES_DIR}/NotABottle/.macxinput-bridge.json" ]]
+
+set +e
+"${ROOT_DIR}/Scripts/install-wine-dll.sh" status --bottles-dir "${ALL_BOTTLES_DIR}" \
+  > "${EVIDENCE_DIR}/bulk-status.log" 2>&1
+BULK_STATUS_RC=$?
+set -e
+[[ "${BULK_STATUS_RC}" -eq 0 ]]
+grep -q "OK: AlphaBottle" "${EVIDENCE_DIR}/bulk-status.log"
+grep -q "OK: Space Bottle" "${EVIDENCE_DIR}/bulk-status.log"
+
+# Add an untouched bottle and a legacy (manifest-less, backup-marker-only) bottle before uninstall --all
+mkdir -p "${ALL_BOTTLES_DIR}/UntouchedBottle/drive_c/windows/system32"
+printf "UNTOUCHED_ORIG_14" > "${ALL_BOTTLES_DIR}/UntouchedBottle/drive_c/windows/system32/xinput1_4.dll"
+cat > "${ALL_BOTTLES_DIR}/UntouchedBottle/user.reg" << 'EOF'
+WINE REGISTRY Version 2
+
+[Software\\Wine\\DllOverrides] 1700000000
+"d3d11"="native,builtin"
+EOF
+cp "${ALL_BOTTLES_DIR}/UntouchedBottle/user.reg" "${TMP_BOTTLES}/untouched-user.reg.expected"
+
+mkdir -p "${ALL_BOTTLES_DIR}/LegacyBottle/drive_c/windows/system32"
+cp "${ROOT_DIR}/.build/wine-dll/xinput1_4.dll" "${ALL_BOTTLES_DIR}/LegacyBottle/drive_c/windows/system32/xinput1_4.dll"
+printf "LEGACY_ORIG_14" > "${ALL_BOTTLES_DIR}/LegacyBottle/drive_c/windows/system32/xinput1_4.dll.macxinput.bak"
+cat > "${ALL_BOTTLES_DIR}/LegacyBottle/user.reg" << 'EOF'
+WINE REGISTRY Version 2
+
+[Software\\Wine\\DllOverrides] 1700000000
+"xinput1_4"="native,builtin"
+EOF
+
+{
+  echo "--- uninstall --all (1st run: mixed installed + legacy + untouched) ---"
+  "${ROOT_DIR}/Scripts/install-wine-dll.sh" uninstall --all --bottles-dir "${ALL_BOTTLES_DIR}"
+  echo "--- uninstall --all (2nd run: 0 installed remaining, must exit 0) ---"
+  "${ROOT_DIR}/Scripts/install-wine-dll.sh" uninstall --all --bottles-dir "${ALL_BOTTLES_DIR}"
+} >> "${EVIDENCE_DIR}/bulk-all.log" 2>&1
+
+[[ "$(cat "${ALL_BOTTLES_DIR}/AlphaBottle/drive_c/windows/system32/xinput1_4.dll")" == "ALPHA_ORIG_14" ]]
+[[ "$(cat "${ALL_BOTTLES_DIR}/Space Bottle/drive_c/windows/system32/xinput1_4.dll")" == "SPACE_ORIG_14" ]]
+[[ "$(cat "${ALL_BOTTLES_DIR}/LegacyBottle/drive_c/windows/system32/xinput1_4.dll")" == "LEGACY_ORIG_14" ]]
+[[ ! -e "${ALL_BOTTLES_DIR}/AlphaBottle/drive_c/windows/system32/xinput1_3.dll" ]]
+[[ ! -e "${ALL_BOTTLES_DIR}/Space Bottle/drive_c/windows/system32/xinput1_3.dll" ]]
+[[ ! -e "${ALL_BOTTLES_DIR}/AlphaBottle/.macxinput-bridge.json" ]]
+[[ ! -e "${ALL_BOTTLES_DIR}/Space Bottle/.macxinput-bridge.json" ]]
+! grep -q '"xinput1_4"=' "${ALL_BOTTLES_DIR}/AlphaBottle/user.reg"
+! grep -q '"xinput1_4"=' "${ALL_BOTTLES_DIR}/Space Bottle/user.reg"
+! grep -q '"xinput1_4"=' "${ALL_BOTTLES_DIR}/LegacyBottle/user.reg"
+grep -q '"d3d11"="native,builtin"' "${ALL_BOTTLES_DIR}/AlphaBottle/user.reg"
+grep -q '"dxgi"="native,builtin"' "${ALL_BOTTLES_DIR}/Space Bottle/user.reg"
+
+# UntouchedBottle must remain 100% intact
+[[ "$(cat "${ALL_BOTTLES_DIR}/UntouchedBottle/drive_c/windows/system32/xinput1_4.dll")" == "UNTOUCHED_ORIG_14" ]]
+cmp -s "${TMP_BOTTLES}/untouched-user.reg.expected" "${ALL_BOTTLES_DIR}/UntouchedBottle/user.reg"
+[[ ! -e "${ALL_BOTTLES_DIR}/UntouchedBottle/user.reg.macxinput.bak" ]]
+
+record "  PASS: bottle install/status/uninstall, --all bulk operations, fallback symlink, metadata, anomaly detection (log: bottle-e2e.log, bulk-all.log)"
 record ""
 record "ALL SMOKE CHECKS PASSED."

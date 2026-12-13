@@ -12,11 +12,14 @@ usage() {
   cat << 'EOF'
 Usage:
   ./Scripts/install-wine-dll.sh list [--bottles-dir DIR]
-  ./Scripts/install-wine-dll.sh install <bottle-name-or-path> [--bottles-dir DIR] [--crossover-xinput PATH]
-  ./Scripts/install-wine-dll.sh uninstall <bottle-name-or-path> [--bottles-dir DIR]
+  ./Scripts/install-wine-dll.sh install (<bottle-name-or-path> | --all) [--bottles-dir DIR] [--crossover-xinput PATH]
+  ./Scripts/install-wine-dll.sh uninstall (<bottle-name-or-path> | --all) [--bottles-dir DIR]
   ./Scripts/install-wine-dll.sh status [<bottle-name-or-path>] [--bottles-dir DIR]
 
 Options:
+  --all                     Apply `install` to all existing bottles (fails if none
+                            exist) or `uninstall` to all bottles with an installed
+                            MacXInput bridge (skips untouched bottles).
   --crossover-xinput PATH   Source Wine xinput1_4.dll used as the xinput1_4_wine.dll
                             fallback (also MACXINPUT_WINE_XINPUT14). When omitted,
                             CrossOver.app is auto-detected.
@@ -371,6 +374,111 @@ sys.exit(main())
 PYEOF
 }
 
+bottle_has_bridge_artifacts() {
+  local bottle_path="$1"
+  local sys32="${bottle_path}/drive_c/windows/system32"
+
+  if [[ -e "${bottle_path}/${MANIFEST_NAME}" || -L "${bottle_path}/${MANIFEST_NAME}" ]]; then
+    return 0
+  fi
+  if [[ -e "${sys32}/${FALLBACK_DLL_NAME}" || -L "${sys32}/${FALLBACK_DLL_NAME}" ]]; then
+    return 0
+  fi
+
+  local dll
+  for dll in "${DLL_NAMES[@]}"; do
+    if [[ -e "${sys32}/${dll}.macxinput.bak" || -e "${sys32}/${dll}.macxinput.absent" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+install_bottle() {
+  local bottle_path="$1"
+  local fallback_source="$2"
+  local bridge_sha="$3"
+  local sys32="${bottle_path}/drive_c/windows/system32"
+  local dll dest bak absent
+  local fallback_path fallback_mode fallback_target fallback_sha
+
+  for dll in "${DLL_NAMES[@]}"; do
+    dest="${sys32}/${dll}"
+    bak="${dest}.macxinput.bak"
+    absent="${dest}.macxinput.absent"
+    if [[ ! -f "${bak}" && ! -f "${absent}" ]]; then
+      if [[ -f "${dest}" ]]; then
+        cp -p "${dest}" "${bak}"
+      else
+        : > "${absent}"
+      fi
+    fi
+    cp "${DLL_DIR}/${dll}" "${dest}"
+  done
+
+  fallback_path="${sys32}/${FALLBACK_DLL_NAME}"
+  fallback_mode="none"
+  fallback_target=""
+  fallback_sha=""
+
+  rm -f "${fallback_path}"
+  if [[ -n "${fallback_source}" && -f "${fallback_source}" ]]; then
+    ln -sfn "${fallback_source}" "${fallback_path}"
+    fallback_mode="symlink"
+    fallback_target="${fallback_source}"
+    fallback_sha="$(sha256_file "${fallback_source}")"
+  elif [[ -f "${sys32}/xinput1_4.dll.macxinput.bak" ]]; then
+    cp -p "${sys32}/xinput1_4.dll.macxinput.bak" "${fallback_path}"
+    fallback_mode="copy"
+    fallback_sha="$(sha256_file "${fallback_path}")"
+  fi
+
+  write_manifest "${bottle_path}" "${bridge_sha}" "${fallback_mode}" \
+    "${fallback_target}" "${fallback_sha}"
+
+  update_user_reg "${bottle_path}/user.reg" install
+  echo "Installed MacXInput XInput bridge DLLs into: ${bottle_path}"
+  echo "Set DllOverrides (xinput1_4, xinput1_3, xinput9_1_0) = native,builtin in user.reg."
+  case "${fallback_mode}" in
+    symlink)
+      echo "Linked ${FALLBACK_DLL_NAME} -> ${fallback_target} (native controller fallback)."
+      ;;
+    copy)
+      echo "Copied original Wine DLL to ${FALLBACK_DLL_NAME} (native controller fallback)."
+      ;;
+    none)
+      echo "No Wine fallback DLL found; bridge will operate in shared-memory-only mode."
+      ;;
+  esac
+  echo "Wrote bridge metadata: ${bottle_path}/${MANIFEST_NAME}"
+}
+
+uninstall_bottle() {
+  local bottle_path="$1"
+  local sys32="${bottle_path}/drive_c/windows/system32"
+  local dll dest bak absent
+
+  for dll in "${DLL_NAMES[@]}"; do
+    dest="${sys32}/${dll}"
+    bak="${dest}.macxinput.bak"
+    absent="${dest}.macxinput.absent"
+    if [[ -f "${bak}" ]]; then
+      mv -f "${bak}" "${dest}"
+    elif [[ -f "${absent}" ]]; then
+      rm -f "${absent}" "${dest}"
+    elif [[ -f "${dest}" ]]; then
+      rm -f "${dest}"
+    fi
+  done
+
+  rm -f "${sys32}/${FALLBACK_DLL_NAME}"
+  rm -f "${bottle_path}/${MANIFEST_NAME}"
+  update_user_reg "${bottle_path}/user.reg" uninstall
+  echo "Uninstalled MacXInput XInput bridge DLLs from: ${bottle_path}"
+  echo "Restored original DLLs (where backed up), removed ${FALLBACK_DLL_NAME},"
+  echo "removed ${MANIFEST_NAME}, and removed xinput overrides from user.reg."
+}
+
 cmd="${1:-}"
 if [[ -z "${cmd}" || "${cmd}" == "-h" || "${cmd}" == "--help" ]]; then
   usage
@@ -379,10 +487,15 @@ fi
 shift
 
 target=""
+all_bottles=0
 bottles_dir_override=""
 crossover_xinput_override=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --all)
+      all_bottles=1
+      shift
+      ;;
     --bottles-dir)
       if [[ $# -lt 2 ]]; then
         echo "Error: --bottles-dir requires a value." >&2
@@ -416,6 +529,11 @@ bottles_dir="$(resolve_bottles_dir "${bottles_dir_override}")"
 
 case "${cmd}" in
   list)
+    if [[ "${all_bottles}" -eq 1 ]]; then
+      echo "Error: --all is only supported with 'install' and 'uninstall'." >&2
+      usage
+      exit 2
+    fi
     echo "Bottles directory: ${bottles_dir}"
     if [[ ! -d "${bottles_dir}" ]]; then
       echo "(Directory does not exist or is not accessible)"
@@ -434,17 +552,16 @@ case "${cmd}" in
     ;;
 
   install)
-    if [[ -z "${target}" ]]; then
-      echo "Error: bottle name or path is required." >&2
+    if [[ "${all_bottles}" -eq 1 && -n "${target}" ]]; then
+      echo "Error: cannot specify both a bottle name/path and --all." >&2
       usage
       exit 2
     fi
-    if [[ ! -f "${DLL_DIR}/xinput1_4.dll" ]]; then
-      echo "DLLs not built yet; running ./Scripts/build-wine-dll.sh ..."
-      "${ROOT_DIR}/Scripts/build-wine-dll.sh"
+    if [[ "${all_bottles}" -eq 0 && -z "${target}" ]]; then
+      echo "Error: bottle name/path or --all is required." >&2
+      usage
+      exit 2
     fi
-    bottle_path="$(resolve_bottle_path "${target}" "${bottles_dir}")"
-    sys32="${bottle_path}/drive_c/windows/system32"
 
     fallback_source="$(resolve_fallback_source "${crossover_xinput_override}" || true)"
     if [[ -n "${crossover_xinput_override}" || -n "${MACXINPUT_WINE_XINPUT14:-}" ]]; then
@@ -454,90 +571,91 @@ case "${cmd}" in
       fi
     fi
 
-    for dll in "${DLL_NAMES[@]}"; do
-      dest="${sys32}/${dll}"
-      bak="${dest}.macxinput.bak"
-      absent="${dest}.macxinput.absent"
-      if [[ ! -f "${bak}" && ! -f "${absent}" ]]; then
-        if [[ -f "${dest}" ]]; then
-          cp -p "${dest}" "${bak}"
-        else
-          : > "${absent}"
-        fi
+    target_bottles=()
+    if [[ "${all_bottles}" -eq 1 ]]; then
+      if [[ ! -d "${bottles_dir}" ]]; then
+        echo "Error: Bottles directory does not exist or is not accessible: ${bottles_dir}" >&2
+        exit 1
       fi
-      cp "${DLL_DIR}/${dll}" "${dest}"
-    done
+      for entry in "${bottles_dir}"/*; do
+        if [[ -d "${entry}/drive_c/windows/system32" ]]; then
+          target_bottles+=("${entry}")
+        fi
+      done
+      if [[ ${#target_bottles[@]} -eq 0 ]]; then
+        echo "Error: No CrossOver bottles found in '${bottles_dir}'." >&2
+        exit 1
+      fi
+    else
+      target_bottles+=("$(resolve_bottle_path "${target}" "${bottles_dir}")")
+    fi
 
-    fallback_path="${sys32}/${FALLBACK_DLL_NAME}"
-    fallback_mode="none"
-    fallback_target=""
-    fallback_sha=""
-
-    rm -f "${fallback_path}"
-    if [[ -n "${fallback_source}" && -f "${fallback_source}" ]]; then
-      ln -sfn "${fallback_source}" "${fallback_path}"
-      fallback_mode="symlink"
-      fallback_target="${fallback_source}"
-      fallback_sha="$(sha256_file "${fallback_source}")"
-    elif [[ -f "${sys32}/xinput1_4.dll.macxinput.bak" ]]; then
-      cp -p "${sys32}/xinput1_4.dll.macxinput.bak" "${fallback_path}"
-      fallback_mode="copy"
-      fallback_sha="$(sha256_file "${fallback_path}")"
+    if [[ ! -f "${DLL_DIR}/xinput1_4.dll" ]]; then
+      echo "DLLs not built yet; running ./Scripts/build-wine-dll.sh ..."
+      "${ROOT_DIR}/Scripts/build-wine-dll.sh"
     fi
 
     bridge_sha="$(sha256_file "${DLL_DIR}/xinput1_4.dll")"
-    write_manifest "${bottle_path}" "${bridge_sha}" "${fallback_mode}" \
-      "${fallback_target}" "${fallback_sha}"
-
-    update_user_reg "${bottle_path}/user.reg" install
-    echo "Installed MacXInput XInput bridge DLLs into: ${bottle_path}"
-    echo "Set DllOverrides (xinput1_4, xinput1_3, xinput9_1_0) = native,builtin in user.reg."
-    case "${fallback_mode}" in
-      symlink)
-        echo "Linked ${FALLBACK_DLL_NAME} -> ${fallback_target} (native controller fallback)."
-        ;;
-      copy)
-        echo "Copied original Wine DLL to ${FALLBACK_DLL_NAME} (native controller fallback)."
-        ;;
-      none)
-        echo "No Wine fallback DLL found; bridge will operate in shared-memory-only mode."
-        ;;
-    esac
-    echo "Wrote bridge metadata: ${bottle_path}/${MANIFEST_NAME}"
+    for bottle_path in "${target_bottles[@]}"; do
+      install_bottle "${bottle_path}" "${fallback_source}" "${bridge_sha}"
+    done
+    if [[ "${all_bottles}" -eq 1 ]]; then
+      echo "Installed MacXInput XInput bridge DLLs into ${#target_bottles[@]} bottle(s)."
+    fi
     echo "Note: Restart CrossOver/bottle apps for changes to take effect."
     ;;
 
   uninstall)
-    if [[ -z "${target}" ]]; then
-      echo "Error: bottle name or path is required." >&2
+    if [[ "${all_bottles}" -eq 1 && -n "${target}" ]]; then
+      echo "Error: cannot specify both a bottle name/path and --all." >&2
       usage
       exit 2
     fi
-    bottle_path="$(resolve_bottle_path "${target}" "${bottles_dir}")"
-    sys32="${bottle_path}/drive_c/windows/system32"
+    if [[ "${all_bottles}" -eq 0 && -z "${target}" ]]; then
+      echo "Error: bottle name/path or --all is required." >&2
+      usage
+      exit 2
+    fi
 
-    for dll in "${DLL_NAMES[@]}"; do
-      dest="${sys32}/${dll}"
-      bak="${dest}.macxinput.bak"
-      absent="${dest}.macxinput.absent"
-      if [[ -f "${bak}" ]]; then
-        mv -f "${bak}" "${dest}"
-      elif [[ -f "${absent}" ]]; then
-        rm -f "${absent}" "${dest}"
-      elif [[ -f "${dest}" ]]; then
-        rm -f "${dest}"
+    if [[ "${all_bottles}" -eq 1 ]]; then
+      if [[ ! -d "${bottles_dir}" ]]; then
+        echo "Error: Bottles directory does not exist or is not accessible: ${bottles_dir}" >&2
+        exit 1
       fi
-    done
-
-    rm -f "${sys32}/${FALLBACK_DLL_NAME}"
-    rm -f "${bottle_path}/${MANIFEST_NAME}"
-    update_user_reg "${bottle_path}/user.reg" uninstall
-    echo "Uninstalled MacXInput XInput bridge DLLs from: ${bottle_path}"
-    echo "Restored original DLLs (where backed up), removed ${FALLBACK_DLL_NAME},"
-    echo "removed ${MANIFEST_NAME}, and removed xinput overrides from user.reg."
+      installed_bottles=()
+      skipped_count=0
+      for entry in "${bottles_dir}"/*; do
+        if [[ -d "${entry}/drive_c/windows/system32" ]]; then
+          if bottle_has_bridge_artifacts "${entry}"; then
+            installed_bottles+=("${entry}")
+          else
+            skipped_count=$((skipped_count + 1))
+          fi
+        fi
+      done
+      if [[ ${#installed_bottles[@]} -eq 0 ]]; then
+        echo "(No installed MacXInput bridges found in: ${bottles_dir})"
+        exit 0
+      fi
+      for bottle_path in "${installed_bottles[@]}"; do
+        uninstall_bottle "${bottle_path}"
+      done
+      echo "Uninstalled MacXInput XInput bridge DLLs from ${#installed_bottles[@]} bottle(s)."
+      if [[ "${skipped_count}" -gt 0 ]]; then
+        echo "(Skipped ${skipped_count} bottle(s) without MacXInput bridge)"
+      fi
+    else
+      bottle_path="$(resolve_bottle_path "${target}" "${bottles_dir}")"
+      uninstall_bottle "${bottle_path}"
+    fi
     ;;
 
   status)
+    if [[ "${all_bottles}" -eq 1 ]]; then
+      echo "Error: --all is only supported with 'install' and 'uninstall'." >&2
+      usage
+      exit 2
+    fi
     set +e
     run_status "${bottles_dir}" "${target}"
     status_rc=$?
