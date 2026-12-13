@@ -46,10 +46,11 @@ swift build --disable-sandbox --product macxinput
 ```
 
 以下を順に実行し、1 つでも失敗すれば非ゼロ終了する:
-1. `swift test --disable-sandbox`（`XUSBParser`, `KeyboardProfile`/`DigitalState`, `SharedMemoryBridge` の全テスト）
+1. `swift test --disable-sandbox`（`Tests/MacXInputCoreTests/` の全テスト）
 2. `.build/debug/macxinput` の実物駆動（`--help`, `dump-default-config` の JSON スキーマ検証, `list`, 未知サブコマンドの終了コード `2`, 未接続時 `monitor` の終了コード `1`）
 3. `./Scripts/build-wine-dll.sh` のビルドおよび `x86_64-w64-mingw32-objdump -p` による 9 シンボル（Ordinal 100 `XInputGetStateEx` 含む）と 3 DLL 出力の検証
-4. `/tmp` 上の隔離ダミーボトルに対する `./Scripts/install-wine-dll.sh` の `list` → `install` → `uninstall` E2E（DLL 配置・`.macxinput.bak`/`.macxinput.absent`・`user.reg` の `native,builtin` 追記と完全復元を検証）
+4. `Tests/WindowsBridgeTests/test_xinput_bridge.c` のホスト C コンパイル（`-std=c11 -Wall -Wextra -Werror`）と実行（ABI レイアウト・スロットルーティング・ハートビート境界値）
+5. `/bin/bash Tests/ScriptTests/test_install_wine_dll.sh` の実行（`/tmp` 隔離ボトルに対する `list`/`install`/`status`/`uninstall` および `--all` 一括・非破壊 E2E）
 
 ### 2. フル検証（明示時・リリース前のみ）
 
@@ -66,7 +67,8 @@ swift build --disable-sandbox --product macxinput
 - `swift-test.log`: `swift test` の全出力
 - `cli.log` / `default-config.json`: CLI 各サブコマンドの出力とダンプ JSON
 - `wine-dll.log` / `dll-exports.txt`: DLL ビルドログと PE エクスポート表
-- `bottle-e2e.log`: 隔離ダミーボトルの `list`/`install`/`uninstall` と `user.reg` 状態ログ
+- `windows-bridge-tests.log`: `Tests/WindowsBridgeTests/test_xinput_bridge.c` の実行ログ
+- `install-wine-dll-tests.log`: `Tests/ScriptTests/test_install_wine_dll.sh` の実行ログ
 - `app-bundle.log`（フル検証時のみ）: `build-app.sh`, `Info.plist` 検査, `codesign --verify` ログ
 
 完了報告には `summary.txt` のパス・実行コマンド・抜粋・終了コードを必ず添付する。

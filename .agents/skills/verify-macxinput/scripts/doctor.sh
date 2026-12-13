@@ -48,6 +48,8 @@ check_file "Scripts/install-wine-dll.sh"
 check_file "Scripts/build-app.sh"
 check_file "WindowsBridge/xinput_bridge.c"
 check_file "WindowsBridge/xinput1_4.def"
+check_file "Tests/WindowsBridgeTests/test_xinput_bridge.c"
+check_file "Tests/ScriptTests/test_install_wine_dll.sh"
 
 if [[ -x "${ROOT_DIR}/.build/debug/macxinput" ]]; then
   echo "[OK]   built CLI present: .build/debug/macxinput"

@@ -14,16 +14,16 @@
 
 ユーザーは `./Scripts/build-wine-dll.sh` で DLL をビルドし、`./Scripts/install-wine-dll.sh list` で CrossOver ボトルを確認、`./Scripts/install-wine-dll.sh install <BottleName>` で導入する。戻す際は `./Scripts/install-wine-dll.sh uninstall <BottleName>` を実行する。
 
-## Driving it with `build-wine-dll.sh` + `objdump` + isolated `install-wine-dll.sh`
+## Driving it with `build-wine-dll.sh` + `objdump` + `Tests/`
 
-`verify-smoke.sh` の `[3/4]` と `[4/4]` で自動駆動される。
+`verify-smoke.sh` の `[3/5]`〜`[5/5]` で自動駆動される。単体テストはそれぞれ独立した機械的ゲートとして直接実行できる:
+- `cc -std=c11 -Wall -Wextra -Werror -I. Tests/WindowsBridgeTests/test_xinput_bridge.c -o /tmp/test_xinput_bridge && /tmp/test_xinput_bridge && rm -f /tmp/test_xinput_bridge`
+- `/bin/bash Tests/ScriptTests/test_install_wine_dll.sh`
 
 計測可能な合格条件:
 - `./Scripts/build-wine-dll.sh`: 終了コード `0`、3 つの `.dll` ファイルが生成され、バイト同一であること。
 - `x86_64-w64-mingw32-objdump -p .build/wine-dll/xinput1_4.dll`: 9 シンボルすべてが存在し、`XInputGetStateEx` が Ordinal `100` であること。
-- `/tmp/macxinput-verify-bottles.*` 上のダミーボトルに対して:
-  - `install` 後: 3 DLL がビルド済み DLL と一致、既存 2 DLL の `.macxinput.bak` 内容保持、未存在 1 DLL の `.macxinput.absent` 存在、`user.reg` に `"xinput1_4"="native,builtin"` 等 3 行と既存 `"d3d11"="native,builtin"` が共存。
-  - `uninstall` 後: 既存 2 DLL が元の内容に復元、未存在 1 DLL およびバックアップ/マーカーが消滅、`user.reg` から xinput 3 行のみ除去され `"d3d11"` が残存。
+- `Tests/WindowsBridgeTests/test_xinput_bridge.c` および `Tests/ScriptTests/test_install_wine_dll.sh`: 終了コード `0`（全アサーション合格、実ボトルへの書き込みゼロ）。
 
 ## Gotchas
 
