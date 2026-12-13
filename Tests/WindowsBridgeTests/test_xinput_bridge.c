@@ -305,6 +305,167 @@ static void test_dynamic_to_sticky_transition_resets_latch(void) {
     CHECK(state.latched[0] == 1);
 }
 
+static void expect_route_ex(
+    const char *label,
+    DWORD index,
+    const uint32_t *connected,
+    const uint32_t *route_specs,
+    uint32_t flags,
+    uint32_t wine_mask,
+    int expected_target,
+    DWORD expected_index
+) {
+    MXSlotRoute route = resolve_slot_route_ex(
+        index, connected, route_specs, MXIP_MAX_SLOTS, flags, wine_mask
+    );
+    if (!route_is(&route, expected_target, expected_index)) {
+        printf(
+            "FAIL %s: slot %u -> target %d index %u (expected target %d index %u)\n",
+            label,
+            (unsigned)index,
+            route.target,
+            (unsigned)route.index,
+            expected_target,
+            (unsigned)expected_index
+        );
+        g_failures++;
+    }
+}
+
+static void expect_legacy(
+    const char *label,
+    DWORD index,
+    const uint32_t *connected,
+    int expected_target,
+    DWORD expected_index
+) {
+    MXSlotRoute route = resolve_slot_route(index, connected, MXIP_MAX_SLOTS);
+    if (!route_is(&route, expected_target, expected_index)) {
+        printf(
+            "FAIL %s: slot %u -> target %d index %u (expected target %d index %u)\n",
+            label,
+            (unsigned)index,
+            route.target,
+            (unsigned)route.index,
+            expected_target,
+            (unsigned)expected_index
+        );
+        g_failures++;
+    }
+}
+
+/* Shared-memory ABI layout that the macOS host writes and the DLL reads. */
+static void test_shared_memory_abi_layout(void) {
+    CHECK(sizeof(SharedMemoryBlock) == (size_t)144);
+    CHECK(offsetof(SharedHeader, flags) == (size_t)12);
+    CHECK(offsetof(SharedSlot, routeSpec) == (size_t)24);
+    CHECK(offsetof(SharedSlot, wineFeedback) == (size_t)28);
+    CHECK(MXIP_TARGET_NONE == 0);
+    CHECK(MXIP_TARGET_SHM == 1);
+    CHECK(MXIP_TARGET_WINE == 2);
+}
+
+/* Missing shared memory always passes through to the same Wine index. */
+static void test_missing_shm_passthrough(void) {
+    for (DWORD i = 0; i <= MXIP_MAX_SLOTS; ++i) {
+        expect_route_ex("null-shm", i, NULL, NULL, 0, 0, MXIP_TARGET_WINE, i);
+    }
+}
+
+/* Legacy AUTO behavior remains 1:1 SHM plus compacted Wine fallback. */
+static void test_legacy_auto_routes(void) {
+    uint32_t none[MXIP_MAX_SLOTS] = {0, 0, 0, 0};
+    uint32_t slot0[MXIP_MAX_SLOTS] = {1, 0, 0, 0};
+    uint32_t sparse[MXIP_MAX_SLOTS] = {1, 0, 1, 0};
+    uint32_t all[MXIP_MAX_SLOTS] = {1, 1, 1, 1};
+
+    for (DWORD i = 0; i < MXIP_MAX_SLOTS; ++i) {
+        expect_legacy("auto-none", i, none, MXIP_TARGET_WINE, i);
+    }
+    expect_legacy("slot0-p1", 0, slot0, MXIP_TARGET_SHM, 0);
+    expect_legacy("slot0-p2", 1, slot0, MXIP_TARGET_WINE, 0);
+    expect_legacy("slot0-p3", 2, slot0, MXIP_TARGET_WINE, 1);
+    expect_legacy("slot0-p4", 3, slot0, MXIP_TARGET_WINE, 2);
+    expect_legacy("sparse-p1", 0, sparse, MXIP_TARGET_SHM, 0);
+    expect_legacy("sparse-p2", 1, sparse, MXIP_TARGET_WINE, 0);
+    expect_legacy("sparse-p3", 2, sparse, MXIP_TARGET_SHM, 2);
+    expect_legacy("sparse-p4", 3, sparse, MXIP_TARGET_WINE, 1);
+    for (DWORD i = 0; i < MXIP_MAX_SLOTS; ++i) {
+        expect_legacy("auto-all", i, all, MXIP_TARGET_SHM, i);
+    }
+}
+
+/* Gapped Wine native indices are filled by connection mask, not compacted. */
+static void test_gapped_wine_connection_mask(void) {
+    uint32_t none[MXIP_MAX_SLOTS] = {0, 0, 0, 0};
+    expect_route_ex("wine-gap", 0, none, NULL, 0, 0x2U, MXIP_TARGET_WINE, 1);
+}
+
+/* Wine Native First consumes Wine 0 before assigning connected SHM 0. */
+static void test_wine_priority_consumes_wine_first(void) {
+    uint32_t slot0[MXIP_MAX_SLOTS] = {1, 0, 0, 0};
+    expect_route_ex(
+        "wine-priority-p1", 0, slot0, NULL, MXIP_FLAG_WINE_PRIORITY, 0x1U,
+        MXIP_TARGET_WINE, 0
+    );
+    expect_route_ex(
+        "wine-priority-p2", 1, slot0, NULL, MXIP_FLAG_WINE_PRIORITY, 0x1U,
+        MXIP_TARGET_SHM, 0
+    );
+}
+
+/* Explicit routes form an arbitrary exact permutation and can disable P4. */
+static void test_explicit_route_permutation(void) {
+    uint32_t all[MXIP_MAX_SLOTS] = {1, 1, 1, 1};
+    uint32_t explicit_routes[MXIP_MAX_SLOTS] = {
+        MXIP_ROUTE_WINE | (1U << 8),
+        MXIP_ROUTE_SHM,
+        MXIP_ROUTE_WINE,
+        MXIP_ROUTE_NONE
+    };
+
+    expect_route_ex("permute-p1", 0, all, explicit_routes, 0, 0, MXIP_TARGET_WINE, 1);
+    expect_route_ex("permute-p2", 1, all, explicit_routes, 0, 0, MXIP_TARGET_SHM, 0);
+    expect_route_ex("permute-p3", 2, all, explicit_routes, 0, 0, MXIP_TARGET_WINE, 0);
+    expect_route_ex("permute-p4", 3, all, explicit_routes, 0, 0, MXIP_TARGET_NONE, 3);
+}
+
+/* Explicit Wine 0 is reserved before AUTO P2 receives connected SHM 0. */
+static void test_explicit_wine_reserved_before_auto_shm(void) {
+    uint32_t slot0[MXIP_MAX_SLOTS] = {1, 0, 0, 0};
+    uint32_t mixed_routes[MXIP_MAX_SLOTS] = {
+        MXIP_ROUTE_WINE, MXIP_ROUTE_AUTO, MXIP_ROUTE_AUTO, MXIP_ROUTE_AUTO
+    };
+
+    expect_route_ex("reserve-p1", 0, slot0, mixed_routes, 0, 0, MXIP_TARGET_WINE, 0);
+    expect_route_ex("reserve-p2", 1, slot0, mixed_routes, 0, 0, MXIP_TARGET_SHM, 0);
+}
+
+/* Out-of-range players, invalid source indices, and unknown kinds are safe. */
+static void test_invalid_routes_fallback_to_none(void) {
+    uint32_t all[MXIP_MAX_SLOTS] = {1, 1, 1, 1};
+    uint32_t invalid_source[MXIP_MAX_SLOTS] = {
+        MXIP_ROUTE_SHM | (4U << 8), MXIP_ROUTE_AUTO, MXIP_ROUTE_AUTO, MXIP_ROUTE_AUTO
+    };
+    uint32_t invalid_wine_source[MXIP_MAX_SLOTS] = {
+        MXIP_ROUTE_WINE | (4U << 8), MXIP_ROUTE_AUTO, MXIP_ROUTE_AUTO, MXIP_ROUTE_AUTO
+    };
+    uint32_t unknown_kind[MXIP_MAX_SLOTS] = {
+        0x99U, MXIP_ROUTE_AUTO, MXIP_ROUTE_AUTO, MXIP_ROUTE_AUTO
+    };
+
+    expect_route_ex("out-of-range-player", 4, all, NULL, 0, 0, MXIP_TARGET_NONE, 4);
+    expect_route_ex(
+        "invalid-shm-source", 0, all, invalid_source, 0, 0, MXIP_TARGET_NONE, 0
+    );
+    expect_route_ex(
+        "invalid-wine-source", 0, all, invalid_wine_source, 0, 0, MXIP_TARGET_NONE, 0
+    );
+    expect_route_ex(
+        "unknown-route-kind", 0, all, unknown_kind, 0, 0, MXIP_TARGET_NONE, 0
+    );
+}
+
 /* Legacy dynamic resolver: same-index SHM affinity, explicit reservation, and
  * Wine passthrough when no shared memory is present. */
 static void test_legacy_dynamic_routing(void) {
@@ -383,6 +544,14 @@ int main(void) {
     test_sticky_preserves_disconnected_wine_latch();
     test_dynamic_mode_promotes_wine_to_p1();
     test_dynamic_to_sticky_transition_resets_latch();
+    test_shared_memory_abi_layout();
+    test_missing_shm_passthrough();
+    test_legacy_auto_routes();
+    test_gapped_wine_connection_mask();
+    test_wine_priority_consumes_wine_first();
+    test_explicit_route_permutation();
+    test_explicit_wine_reserved_before_auto_shm();
+    test_invalid_routes_fallback_to_none();
     test_legacy_dynamic_routing();
     test_host_heartbeat_tracker();
 
