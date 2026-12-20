@@ -43,6 +43,41 @@ cat > "${CONTENTS_DIR}/Info.plist" << 'EOF'
 </plist>
 EOF
 
+WINE_DLL_DIR="${ROOT_DIR}/.build/wine-dll"
+WINE_DLL_NAMES=("xinput1_4.dll" "xinput1_3.dll" "xinput9_1_0.dll")
+BUNDLED_DLL_DIR="${CONTENTS_DIR}/Resources/wine-dll"
+MINGW_CC_BIN="${MINGW_CC:-x86_64-w64-mingw32-gcc}"
+
+missing_wine_dll=0
+for dll in "${WINE_DLL_NAMES[@]}"; do
+  if [[ ! -f "${WINE_DLL_DIR}/${dll}" ]]; then
+    missing_wine_dll=1
+  fi
+done
+
+if [[ "${missing_wine_dll}" -eq 1 ]] && command -v "${MINGW_CC_BIN}" >/dev/null 2>&1; then
+  echo "Building Windows bridge DLLs..."
+  if ! "${ROOT_DIR}/Scripts/build-wine-dll.sh"; then
+    echo "Warning: failed to build Windows bridge DLLs." >&2
+  fi
+fi
+
+all_wine_dlls_present=1
+for dll in "${WINE_DLL_NAMES[@]}"; do
+  if [[ ! -f "${WINE_DLL_DIR}/${dll}" ]]; then
+    all_wine_dlls_present=0
+  fi
+done
+
+if [[ "${all_wine_dlls_present}" -eq 1 ]]; then
+  mkdir -p "${BUNDLED_DLL_DIR}"
+  for dll in "${WINE_DLL_NAMES[@]}"; do
+    cp "${WINE_DLL_DIR}/${dll}" "${BUNDLED_DLL_DIR}/${dll}"
+  done
+else
+  echo "Warning: Windows bridge DLLs not found in ${WINE_DLL_DIR}; building app without bundled wine-dll resources." >&2
+fi
+
 codesign --force --deep --sign - "${APP_BUNDLE}"
 codesign --verify --verbose=2 "${APP_BUNDLE}"
 

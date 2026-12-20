@@ -20,6 +20,7 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
   private var lastWineHeartbeatChange: Date?
   private var wineFeedbackTimer: Timer?
   private var bottleHealthReports: [BottleHealthReport] = []
+  private var bundledBridgeSource: BundledBridgeDLLSource?
   private var lastBottleHealthCheck: Date?
   private let bottleHealthCheckInterval: TimeInterval = 10
   private var configURL: URL {
@@ -28,6 +29,7 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
   }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
+    bundledBridgeSource = BundledBridgeDLLSource.fromBundle(.main)
     ensureConfigFileExists()
     let profile = loadProfileOrDefault()
     let settings = (try? ControllerSettings.load()) ?? ControllerSettings()
@@ -88,13 +90,20 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     let problematicBottles = bottleHealthReports.filter { $0.isInstalled && !$0.isHealthy }
     if !problematicBottles.isEmpty {
       for report in problematicBottles {
+        let isUpdateOnly = !report.issues.isEmpty && report.issues.allSatisfy {
+          if case .outdatedBridgeDLL = $0 { return true }
+          return false
+        }
+        let title = isUpdateOnly
+          ? "⚠ CrossOver Bridge Update: \(report.bottleName) — \(report.summary)"
+          : "⚠ CrossOver Bridge Issue: \(report.bottleName) — \(report.summary)"
         let warningItem = NSMenuItem(
-          title: "⚠ CrossOver Bridge Issue: \(report.bottleName) — \(report.summary)",
+          title: title,
           action: nil,
           keyEquivalent: ""
         )
-        warningItem.isEnabled = false
         warningItem.toolTip = report.bottlePath
+        warningItem.submenu = makeBottleIssueMenu(for: report)
         menu.addItem(warningItem)
       }
       menu.addItem(.separator())
@@ -196,6 +205,49 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
       }
       return "XInput"
     }
+  }
+
+  private func makeBottleIssueMenu(for report: BottleHealthReport) -> NSMenu {
+    let submenu = NSMenu()
+
+    let bottleItem = NSMenuItem(
+      title: "Bottle: \(report.bottlePath)",
+      action: nil,
+      keyEquivalent: ""
+    )
+    bottleItem.isEnabled = false
+    submenu.addItem(bottleItem)
+
+    let issuesItem = NSMenuItem(
+      title: "Issues: \(report.summary)",
+      action: nil,
+      keyEquivalent: ""
+    )
+    issuesItem.isEnabled = false
+    submenu.addItem(issuesItem)
+
+    submenu.addItem(.separator())
+
+    if bundledBridgeSource != nil {
+      let reinstallItem = NSMenuItem(
+        title: "Reinstall Bridge in \"\(report.bottleName)\"...",
+        action: #selector(confirmReinstallBridge(_:)),
+        keyEquivalent: ""
+      )
+      reinstallItem.target = self
+      reinstallItem.representedObject = report.bottlePath
+      submenu.addItem(reinstallItem)
+    } else {
+      let unavailableItem = NSMenuItem(
+        title: "Bundled bridge DLLs unavailable — run ./Scripts/install-wine-dll.sh install \"\(report.bottleName)\"",
+        action: nil,
+        keyEquivalent: ""
+      )
+      unavailableItem.isEnabled = false
+      submenu.addItem(unavailableItem)
+    }
+
+    return submenu
   }
 
   private func makeControllerMenu(for snapshot: ManagedControllerSnapshot) -> NSMenu {
@@ -473,8 +525,65 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
     lastBottleHealthCheck = now
     bottleHealthReports = BottleHealthChecker.inspectAllInstalledBottles(
-      in: BottleHealthChecker.defaultBottlesDirectory()
+      in: BottleHealthChecker.defaultBottlesDirectory(),
+      expectedBridgeSha256: bundledBridgeSource?.bridgeDllSha256
     )
+  }
+
+  @objc private func confirmReinstallBridge(_ sender: NSMenuItem) {
+    guard let bottlePath = sender.representedObject as? String,
+          let source = bundledBridgeSource else { return }
+
+    NSApp.activate(ignoringOtherApps: true)
+
+    let plan: BottleBridgeInstallPlan
+    do {
+      plan = try BottleBridgeInstaller.makeInstallPlan(
+        bottleURL: URL(fileURLWithPath: bottlePath, isDirectory: true),
+        source: source
+      )
+    } catch {
+      let alert = NSAlert()
+      alert.messageText = "Failed to Prepare Bridge Reinstall"
+      alert.informativeText = error.localizedDescription
+      alert.alertStyle = .warning
+      alert.runModal()
+      return
+    }
+
+    let confirmation = NSAlert()
+    confirmation.messageText = "Reinstall MacXInput Bridge in \"\(plan.bottleName)\"?"
+    confirmation.informativeText = plan.confirmationSummary
+    confirmation.alertStyle = .warning
+    confirmation.addButton(withTitle: "Reinstall Bridge")
+    confirmation.addButton(withTitle: "Cancel")
+    guard confirmation.runModal() == .alertFirstButtonReturn else { return }
+
+    do {
+      let postReport = try BottleBridgeInstaller.apply(plan)
+      refreshBottleHealth(force: true)
+      updateStatusIcon()
+      if postReport.isHealthy {
+        let alert = NSAlert()
+        alert.messageText = "MacXInput Bridge Reinstalled"
+        alert.informativeText =
+          "Reinstalled the MacXInput bridge in:\n\(postReport.bottlePath)\n\nRestart CrossOver and any running games for the changes to take effect."
+        alert.alertStyle = .informational
+        alert.runModal()
+      } else {
+        let alert = NSAlert()
+        alert.messageText = "Bridge Reinstall Completed with Issues"
+        alert.informativeText = postReport.summary
+        alert.alertStyle = .warning
+        alert.runModal()
+      }
+    } catch {
+      let alert = NSAlert()
+      alert.messageText = "Failed to Reinstall Bridge"
+      alert.informativeText = error.localizedDescription
+      alert.alertStyle = .warning
+      alert.runModal()
+    }
   }
 
   @objc private func toggleGlobalEnabled() {

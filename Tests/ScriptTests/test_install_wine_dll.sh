@@ -360,6 +360,87 @@ run "${LOG_DIR}/single-status-invalid.log" "${INSTALLER}" status /does/not/exist
 expect_rc "single: status for nonexistent bottle exits 2" 2
 
 # ---------------------------------------------------------------------------
+# Outdated bridge DLL detection and non-destructive reinstall recovery
+# ---------------------------------------------------------------------------
+printf -- '\n--- outdated bridge DLL status and reinstall ---\n'
+
+OUTDATED_BOTTLE="${BOTTLES_DIR}/OutdatedBottle"
+OUTDATED_SYS32="${OUTDATED_BOTTLE}/drive_c/windows/system32"
+OUTDATED_WINE_XINPUT="${TMP_ROOT}/outdated-wine-xinput1_4.dll"
+mkdir -p "${OUTDATED_SYS32}"
+printf "WINE_ORIGINAL_OUTDATED" > "${OUTDATED_WINE_XINPUT}"
+for dll in xinput1_4.dll xinput1_3.dll xinput9_1_0.dll; do
+  printf "OLD_BRIDGE_V0" > "${OUTDATED_SYS32}/${dll}"
+done
+printf "ORIGINAL_14" > "${OUTDATED_SYS32}/xinput1_4.dll.macxinput.bak"
+printf "ORIGINAL_13" > "${OUTDATED_SYS32}/xinput1_3.dll.macxinput.bak"
+printf "ORIGINAL_9_1_0" > "${OUTDATED_SYS32}/xinput9_1_0.dll.macxinput.bak"
+printf "ORIGINAL_FALLBACK" > "${OUTDATED_SYS32}/xinput1_4_wine.dll"
+cat > "${OUTDATED_BOTTLE}/user.reg" << 'EOF'
+WINE REGISTRY Version 2
+
+[Software\\Wine\\DllOverrides] 1700000000
+"xinput1_4"="native,builtin"
+"xinput1_3"="native,builtin"
+"xinput9_1_0"="native,builtin"
+EOF
+python3 - "${OUTDATED_BOTTLE}/.macxinput-bridge.json" \
+  "${OUTDATED_SYS32}/xinput1_4.dll" \
+  "${OUTDATED_SYS32}/xinput1_4_wine.dll" << 'PYEOF'
+import hashlib
+import json
+import sys
+
+manifest_path, bridge_path, fallback_path = sys.argv[1:4]
+
+
+def sha256(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+with open(manifest_path, "w", encoding="utf-8") as f:
+    json.dump(
+        {
+            "version": 1,
+            "bridgeDllSha256": sha256(bridge_path),
+            "fallbackMode": "copy",
+            "fallbackTarget": None,
+            "fallbackSha256": sha256(fallback_path),
+        },
+        f,
+        indent=2,
+        sort_keys=True,
+    )
+    f.write("\n")
+PYEOF
+
+run "${LOG_DIR}/single-status-outdated.log" "${INSTALLER}" status OutdatedBottle \
+  --bottles-dir "${BOTTLES_DIR}"
+expect_rc "outdated: status exits 1" 1
+check "outdated: status reports outdated bridge DLL" \
+  grep -q "outdated bridge DLL (update available)" "${LOG_DIR}/single-status-outdated.log"
+check "outdated: status does not report modified bridge DLL" \
+  lacks_line "modified bridge DLL" "${LOG_DIR}/single-status-outdated.log"
+
+run "${LOG_DIR}/single-install-outdated.log" "${INSTALLER}" install OutdatedBottle \
+  --bottles-dir "${BOTTLES_DIR}" --crossover-xinput "${OUTDATED_WINE_XINPUT}"
+expect_rc "outdated: reinstall exits 0" 0
+check "outdated: xinput1_4.dll updated to built bridge" \
+  cmp -s "${DLL_DIR}/xinput1_4.dll" "${OUTDATED_SYS32}/xinput1_4.dll"
+run "${LOG_DIR}/single-status-outdated-reinstalled.log" "${INSTALLER}" status OutdatedBottle \
+  --bottles-dir "${BOTTLES_DIR}"
+expect_rc "outdated: status after reinstall exits 0" 0
+check "outdated: status after reinstall reports OK" \
+  grep -q "OK" "${LOG_DIR}/single-status-outdated-reinstalled.log"
+check_eq_file "outdated: original xinput1_4.dll backup preserved" \
+  "${OUTDATED_SYS32}/xinput1_4.dll.macxinput.bak" "ORIGINAL_14"
+check_eq_file "outdated: original xinput1_3.dll backup preserved" \
+  "${OUTDATED_SYS32}/xinput1_3.dll.macxinput.bak" "ORIGINAL_13"
+check_eq_file "outdated: original xinput9_1_0.dll backup preserved" \
+  "${OUTDATED_SYS32}/xinput9_1_0.dll.macxinput.bak" "ORIGINAL_9_1_0"
+
+# ---------------------------------------------------------------------------
 # Bulk --all install/uninstall (equivalence classes and boundary cases)
 # ---------------------------------------------------------------------------
 printf -- '\n--- bulk --all install/uninstall ---\n'

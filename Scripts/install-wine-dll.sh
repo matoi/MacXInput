@@ -197,8 +197,13 @@ PYEOF
 run_status() {
   local bottles_dir="$1"
   local target="$2"
+  local current_bridge_sha=""
 
-  python3 - "${bottles_dir}" "${target}" << 'PYEOF'
+  if [[ -f "${DLL_DIR}/xinput1_4.dll" ]]; then
+    current_bridge_sha="$(sha256_file "${DLL_DIR}/xinput1_4.dll")"
+  fi
+
+  python3 - "${bottles_dir}" "${target}" "${current_bridge_sha}" << 'PYEOF'
 import hashlib
 import json
 import os
@@ -207,6 +212,7 @@ import sys
 
 bottles_dir = sys.argv[1]
 target = sys.argv[2] if len(sys.argv) > 2 else ""
+current_bridge_sha = sys.argv[3] if len(sys.argv) > 3 else ""
 bridge_names = ["xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"]
 override_names = ["xinput1_4", "xinput1_3", "xinput9_1_0"]
 manifest_name = ".macxinput-bridge.json"
@@ -258,7 +264,7 @@ def parse_overrides(path):
     return found
 
 
-def inspect_bottle(bottle):
+def inspect_bottle(bottle, current_bridge_sha):
     manifest_path = os.path.join(bottle, manifest_name)
     if not os.path.exists(manifest_path):
         return "NOT_INSTALLED", []
@@ -282,6 +288,12 @@ def inspect_bottle(bottle):
     if not valid_bridge_hash:
         issues.append("invalid metadata bridgeDllSha256")
         bridge_hash = None
+    elif (
+        isinstance(current_bridge_sha, str)
+        and re.fullmatch(r"[0-9a-fA-F]{64}", current_bridge_sha)
+        and bridge_hash.lower() != current_bridge_sha.lower()
+    ):
+        issues.append("outdated bridge DLL (update available)")
 
     fallback_mode = meta.get("fallbackMode")
     if fallback_mode not in ("symlink", "copy", "none"):
@@ -342,7 +354,7 @@ def main():
                 file=sys.stderr,
             )
             return 2
-        status, issues = inspect_bottle(bottle)
+        status, issues = inspect_bottle(bottle, current_bridge_sha)
         print_report(bottle, status, issues)
         return 1 if status == "ISSUE" else 0
 
@@ -359,7 +371,7 @@ def main():
         if not os.path.exists(os.path.join(bottle, manifest_name)):
             continue
         inspected += 1
-        status, issues = inspect_bottle(bottle)
+        status, issues = inspect_bottle(bottle, current_bridge_sha)
         print_report(bottle, status, issues)
         if status == "ISSUE":
             any_issue = True
