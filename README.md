@@ -4,8 +4,8 @@ Low-latency macOS userspace USB X-Input (XUSB) bridge written in Swift.
 
 > [!NOTE]
 > **Output Modes:**
-> 1. **Keyboard Mode (`CGEvent`)** — Translates X-Input buttons into macOS keyboard events. Suited for **leverless controllers and fighting sticks** on native macOS apps and CrossOver. (For titles like *Street Fighter 6* where menu keys are hardcoded separately from battle keys, use a regular keyboard/mouse for menus.)
-> 2. **CrossOver XInput Mode (Shared Memory + `xinput1_4.dll`)** — Writes full `XINPUT_STATE` (all buttons, analog sticks, and analog triggers for up to 4 players) into a lock-free seqlock shared memory file (`/tmp/macxinput.shm`) read directly by a lightweight Windows DLL inside a CrossOver/Wine bottle. Games inside CrossOver see a **native Xbox controller** (including menus and analog axes) with near-zero overhead.
+> 1. **Keyboard Mode (`CGEvent`)** — Translates X-Input buttons into macOS keyboard events. Suited for **leverless controllers and fighting sticks** on native macOS apps and Wine/CrossOver. (For titles like *Street Fighter 6* where menu keys are hardcoded separately from battle keys, use a regular keyboard/mouse for menus.)
+> 2. **Wine / CrossOver XInput Mode (Shared Memory + `xinput1_4.dll`)** — Writes full `XINPUT_STATE` (all buttons, analog sticks, and analog triggers for up to 4 players) into a lock-free seqlock shared memory file (`/tmp/macxinput.shm`) read directly by a lightweight Windows DLL inside any Wine prefix (`WINEPREFIX`, including CrossOver bottles, Whisky, Kegworks/Wineskin, and Homebrew Wine). Games see a **native Xbox controller** (including menus and analog axes) with near-zero overhead.
 >
 > *System-wide macOS virtual gamepad output (`IOHIDUserDevice`) is not currently implemented.*
 
@@ -16,7 +16,7 @@ Low-latency macOS userspace USB X-Input (XUSB) bridge written in Swift.
 - **Multi-controller & hotplug**: Automatically attaches/detaches multiple controllers as you plug or unplug them, with global and per-controller enable/disable toggles.
 - **Low-latency hot path**: Keeps 4 DMA buffers permanently queued on the USB Interrupt IN pipe (`.userInteractive` QoS, App Nap disabled via `.latencyCritical`) and decodes 20-byte XUSB packets with zero heap allocations.
 - **Menu bar app (`MacXInput.app`)**: Lightweight AppKit status item with per-controller output mode submenus, individual enable/disable toggles, and live-reloading `~/.config/macxinput/keymap.json`.
-- **CrossOver / Wine XInput bridge**: 4-player lock-free seqlock shared memory (`/tmp/macxinput.shm`) paired with a lightweight Windows `xinput1_4.dll` and automated bottle install/uninstall scripts.
+- **Wine / CrossOver XInput bridge**: 4-player lock-free seqlock shared memory (`/tmp/macxinput.shm`) paired with lightweight Windows XInput bridge DLLs (`xinput1_4.dll`, `xinput1_3.dll`, `xinput9_1_0.dll`) and menu bar + CLI install/update/uninstall tooling for any Wine prefix (`WINEPREFIX`) and auto-discovered CrossOver bottles.
 - **CLI tool (`macxinput`)**: Includes `list`, real-time input/latency `monitor`, `keyboard`, and `bridge` subcommands.
 
 ## Quick Start
@@ -30,53 +30,55 @@ open .build/MacXInput.app
 
 - **Keyboard Mode**: On first launch, grant **MacXInput.app** permission under **System Settings > Privacy & Security > Accessibility** (and **Input Monitoring / Device Control & Data Access** if prompted). Keymap config is stored at `~/.config/macxinput/keymap.json` (aligned 1:1 with *Street Fighter 6* PC default keyboard bindings) and can be reloaded live from the menu bar.
 
-### 2. CrossOver XInput Bridge Mode (Optional — Full Gamepad in CrossOver)
+### 2. Wine / CrossOver XInput Bridge Mode (Optional — Full Gamepad in Wine / CrossOver)
 
-Allows 64-bit Windows games inside CrossOver/Wine (such as *Street Fighter 6*) to read your controller directly via `XInputGetState` / `XInputGetStateEx` with full analog & menu support.
+Allows 64-bit Windows games inside any Wine prefix (`WINEPREFIX` — CrossOver, Whisky, Kegworks/Wineskin, Homebrew Wine, etc.) to read your controller directly via `XInputGetState` / `XInputGetStateEx` with full analog & menu support.
 
 1. Build the Windows XInput bridge DLLs (requires `brew install mingw-w64`):
    ```bash
    ./Scripts/build-wine-dll.sh
    ```
-   This produces `xinput1_4.dll`, `xinput1_3.dll`, and `xinput9_1_0.dll` in `.build/wine-dll/`.
-2. Install them into a CrossOver bottle (automatically detects custom `BottleDir` from CrossOver settings, backs up original DLLs, and configures `native,builtin` overrides in `user.reg`):
+   This produces `xinput1_4.dll`, `xinput1_3.dll`, and `xinput9_1_0.dll` in `.build/wine-dll/`. (`./Scripts/build-app.sh` also builds and bundles them into `MacXInput.app/Contents/Resources/wine-dll/` automatically when `mingw-w64` is installed.)
+2. Install the bridge into any Wine prefix — either from the `MacXInput.app` menu bar (**Wine / CrossOver Bridge > Install Bridge to Wine Prefix...**, or from an auto-discovered CrossOver bottle submenu with a full-path confirmation dialog), or via CLI:
    ```bash
    ./Scripts/install-wine-dll.sh list
+   # Install into any Wine prefix path (e.g. ~/.wine, Whisky, Heroic, or Wineskin/Kegworks .app):
+   ./Scripts/install-wine-dll.sh install ~/.wine
+   ./Scripts/install-wine-dll.sh install "/path/to/Wrapper.app"
+   # Or by CrossOver bottle name (auto-detects CrossOver's BottleDir):
    ./Scripts/install-wine-dll.sh install Steam
-   # Or install into all existing bottles at once:
+   # Install into all discovered CrossOver bottles and registered Wine prefixes:
    # ./Scripts/install-wine-dll.sh install --all
-   # Or specify a custom bottles directory or full bottle path:
-   # ./Scripts/install-wine-dll.sh install /path/to/Bottles/EpicGames
    # Explicitly point at Wine's own xinput1_4.dll for native controller fallback:
-   # ./Scripts/install-wine-dll.sh install Steam --crossover-xinput "/path/to/xinput1_4.dll"
-   # Inspect installed bottles for CrossOver updates/overwrites or broken fallback links:
+   # ./Scripts/install-wine-dll.sh install ~/.wine --wine-xinput "/path/to/xinput1_4.dll"
+   # Inspect installed prefixes for overwrites, outdated DLLs, broken fallback links, or missing Z: drive mapping:
    # ./Scripts/install-wine-dll.sh status
-   # ./Scripts/install-wine-dll.sh status Steam
-   # To revert cleanly (single bottle or all installed bottles):
-   # ./Scripts/install-wine-dll.sh uninstall Steam
+   # ./Scripts/install-wine-dll.sh status ~/.wine
+   # To revert cleanly (single prefix or all installed prefixes):
+   # ./Scripts/install-wine-dll.sh uninstall ~/.wine
    # ./Scripts/install-wine-dll.sh uninstall --all
    ```
-   *(Using `native,builtin` keeps 32-bit Steam working with Wine's builtin 32-bit DLLs while 64-bit games use the native bridge DLL. The installer also links `xinput1_4_wine.dll` so macOS-paired wireless controllers handled natively by CrossOver/Wine keep working and are merged into free XInput player slots alongside MacXInput controllers. `./Scripts/build-app.sh` bundles the built bridge DLLs into `MacXInput.app/Contents/Resources/wine-dll/`, and the menu bar app warns if an installed bottle's bridge is overwritten, outdated relative to the app's bundled DLLs, or has a broken fallback link.)*
+   *(Using `native,builtin` keeps 32-bit helpers such as Steam working with Wine's builtin 32-bit DLLs while 64-bit games use the native bridge DLL. Installed prefixes are tracked in `~/.config/macxinput/wine-prefixes.json` alongside auto-discovered CrossOver bottles. For native controller fallback (`xinput1_4_wine.dll`), CrossOver bottles auto-link CrossOver.app's `xinput1_4.dll`, whereas generic Wine prefixes use their own original `xinput1_4.dll` (preserving symlinked Wine runtime DLLs or copying the backup) and never cross-link CrossOver.app's DLL.)*
 3. In Steam, disable **Steam Input** (in the game's Properties > Controller, and in Steam's Controller settings if needed). Besides preventing double input, leaving Steam Input enabled under CrossOver with MSync can cause `steam.exe` / `winedevice.exe` to hang on exit and remain orphaned.
-4. In the `MacXInput.app` menu bar, open the target controller under **Controllers** and select **CrossOver XInput (Shared Memory)**.
+4. In the `MacXInput.app` menu bar, open the target controller under **Controllers** and select **Wine / CrossOver XInput (Shared Memory)**.
 
 > [!IMPORTANT]
-> **When a game stops seeing your controller (`modified bridge DLL` / `outdated bridge DLL`):**
-> First-run game installers (such as DirectX June 2010 Redistributable / `UE4PrereqSetup`) or CrossOver updates can overwrite bridge DLLs inside a bottle. Because DirectX Redistributable overwrites only `xinput1_3.dll`, a game using `xinput1_4.dll` (e.g. *Street Fighter 6*) can keep working while a game using `xinput1_3.dll` (e.g. Unreal Engine 4 titles such as *Stellar Blade*) stops responding completely.
+> **When a game stops seeing your controller (`modified bridge DLL` / `outdated bridge DLL` / `invalid Z: drive mapping`):**
+> First-run game installers (such as DirectX June 2010 Redistributable / `UE4PrereqSetup`) or Wine/CrossOver updates can overwrite bridge DLLs inside a prefix. Because DirectX Redistributable overwrites only `xinput1_3.dll`, a game using `xinput1_4.dll` (e.g. *Street Fighter 6*) can keep working while a game using `xinput1_3.dll` (e.g. Unreal Engine 4 titles such as *Stellar Blade*) stops responding completely. Generic Wine prefixes also require `dosdevices/z:` to point to `/` so the bridge DLL can open `Z:\tmp\macxinput.shm`.
 >
-> - Check the `MacXInput.app` menu bar for `⚠ CrossOver Bridge Issue` / `⚠ CrossOver Bridge Update`, or run `./Scripts/install-wine-dll.sh status`.
-> - To repair or update a bottle, open the warning item's submenu and choose **Reinstall Bridge in "<Bottle>"...** (a confirmation dialog lists the exact bottle path, source DLLs, and target files before writing anything), or run:
+> - Check the `MacXInput.app` menu bar for `⚠ Wine Bridge Issue` / `⚠ Wine Bridge Update` (or **Wine / CrossOver Bridge**), or run `./Scripts/install-wine-dll.sh status`.
+> - To repair, update, or uninstall, use the prefix's submenu in the menu bar (a confirmation dialog lists the exact prefix path, kind, source DLLs, and every target file before modifying anything), or run:
 >   ```bash
->   ./Scripts/install-wine-dll.sh install <bottle>   # or --all
+>   ./Scripts/install-wine-dll.sh install <prefix-or-bottle>   # or --all
 >   ```
-> - Existing `.macxinput.bak` backups are preserved. Restart CrossOver and any running games for the restored DLLs to take effect.
+> - Existing `.macxinput.bak` backups are preserved. Restart Wine/CrossOver and any running games for the restored DLLs to take effect.
 
 > [!NOTE]
 > **CrossOver + Steam exit behavior (not caused by MacXInput):**
 > Launching a game directly via CrossOver's per-game `.app` shortcut (generated from Steam's `.url` file, e.g. `steam://rungameid/...`) keeps `steam.exe` running in the background after the game closes, which makes macOS show the game as still running and leaves Dock icons such as `steamsysinfo.exe` (`steamwebhelper.exe`). To exit cleanly, launch **Steam.app** first, start the game from the Steam library, and use **Steam > Exit** after closing the game (or reopen **Steam.app** to bring the hidden window back and choose **Steam > Exit**).
 
 > [!CAUTION]
-> Replacing `xinput*.dll` inside a CrossOver bottle is intended for Wine/CrossOver environments only. Use at your own discretion with online games that enforce strict anti-cheat or tamper policies.
+> Replacing `xinput*.dll` inside a Wine prefix is intended for Wine/CrossOver environments only. Use at your own discretion with online games that enforce strict anti-cheat or tamper policies.
 
 ### 3. Per-Controller Output Mode & Settings
 
@@ -84,10 +86,10 @@ Each connected controller can use a different output backend. In the menu bar, o
 
 - **Enabled** — toggle this controller without affecting others (persisted across restarts; disabling releases its XInput slot).
 - **Keyboard (CGEvent)** — send macOS key events through the current keymap.
-- **CrossOver XInput (Shared Memory)** — expose a native XInput player slot (`P1`–`P4`) to CrossOver/Wine.
+- **Wine / CrossOver XInput (Shared Memory)** — expose a native XInput player slot (`P1`–`P4`) to Wine/CrossOver.
 - **Player Slot (`Auto` / `P1`–`P4`)** — assign a preferred XInput player slot (swapping or displacing an existing occupant automatically).
 
-The parent controller item shows the active mode and USB interface (`if=<N>`), for example `[XInput P1] Vendor Product (VID:PID, if=3)`. Switching one controller's mode stops and re-attaches only that controller; other controllers keep running. Reloading the keymap re-attaches only keyboard-mode controllers. The menu bar app keeps shared memory alive even with no CrossOver-mode USB controllers so player routing and Wine native feedback remain available.
+The parent controller item shows the active mode and USB interface (`if=<N>`), for example `[XInput P1] Vendor Product (VID:PID, if=3)`. Switching one controller's mode stops and re-attaches only that controller; other controllers keep running. Reloading the keymap re-attaches only keyboard-mode controllers. The menu bar app keeps shared memory alive even with no Wine-mode USB controllers so player routing and Wine native feedback remain available.
 
 Per-controller modes, enabled states, preferred player slots, explicit player routes, and Auto priority are saved to `~/.config/macxinput/settings.json`:
 
@@ -98,7 +100,7 @@ Per-controller modes, enabled states, preferred player slots, explicit player ro
     "045E:028E:if=3" : false
   },
   "outputModes" : {
-    "045E:028E:if=0:sn=ABC123" : "crossoverXInput",
+    "045E:028E:if=0:sn=ABC123" : "wineXInput",
     "045E:028E:if=0:sn=DEF456" : "keyboard"
   },
   "preferredPlayerSlots" : {
