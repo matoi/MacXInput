@@ -350,7 +350,7 @@ public struct ControllerSettings: Codable, Equatable, Sendable {
 
 /// Assigns CrossOver XInput shared-memory player slots (0..3) to controllers.
 ///
-/// Only `.crossoverXInput` controllers consume a slot. Switching a controller to `.keyboard`
+/// Only `.wineXInput` controllers consume a slot. Switching a controller to `.keyboard`
 /// releases its slot so another controller can reuse it.
 public struct PlayerSlotAllocator: Equatable, Sendable {
   public private(set) var assignments: [ControllerID: Int]
@@ -392,7 +392,7 @@ public struct PlayerSlotAllocator: Equatable, Sendable {
 
   /// Assigns a slot for `id` with support for disabled release and preferred slot (`0..<capacity`).
   ///
-  /// - When `mode != .crossoverXInput` or `!enabled`, releases `id` and returns `(nil, nil)`.
+  /// - When `mode != .wineXInput` or `!enabled`, releases `id` and returns `(nil, nil)`.
   /// - When `preferredSlot` is valid and occupied by another controller `other`:
   ///   - Swaps slots if `id` already held one.
   ///   - Otherwise moves `other` to the lowest free slot (or evicts `other` if full).
@@ -405,7 +405,7 @@ public struct PlayerSlotAllocator: Equatable, Sendable {
     preferredSlot: Int?,
     capacity: Int = SharedMemoryLayout.maxSlots
   ) -> (slot: Int?, displacedID: ControllerID?) {
-    guard mode == .crossoverXInput && enabled else {
+    guard mode == .wineXInput && enabled else {
       assignments.removeValue(forKey: id)
       return (nil, nil)
     }
@@ -458,7 +458,7 @@ public struct PlayerSlotAllocator: Equatable, Sendable {
     allowDisplace: Bool,
     capacity: Int = SharedMemoryLayout.maxSlots
   ) -> (slot: Int?, displacedID: ControllerID?) {
-    guard mode == .crossoverXInput && enabled else {
+    guard mode == .wineXInput && enabled else {
       release(id)
       return (nil, nil)
     }

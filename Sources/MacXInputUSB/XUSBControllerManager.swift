@@ -26,7 +26,7 @@ public struct ControllerID: Hashable, Sendable, CustomStringConvertible {
 /// Output backend mode for an individual controller.
 public enum OutputMode: String, Codable, Sendable, Equatable {
   case keyboard
-  case crossoverXInput
+  case wineXInput
 }
 
 /// Pure inactivity tracker used to auto-reset sticky slots when a Wine session ends.
@@ -378,7 +378,7 @@ public final class XUSBControllerManager: @unchecked Sendable {
   /// Switches the output backend for a single controller without disturbing other controllers.
   ///
   /// Only the target controller's slot is stopped and re-attached. The shared memory bridge is
-  /// maintained while at least one `.crossoverXInput` controller remains attached and is released
+  /// maintained while at least one `.wineXInput` controller remains attached and is released
   /// as soon as the last one detaches.
   public func setOutputMode(_ mode: OutputMode, for id: ControllerID) {
     hotplugQueue.async { [weak self] in
@@ -541,10 +541,10 @@ public final class XUSBControllerManager: @unchecked Sendable {
     }
   }
 
-  /// Replaces sticky reservations with the current active crossover assignments.
+  /// Replaces sticky reservations with the current active Wine XInput assignments.
   private static func rebuildStickyReservationsLocked(_ current: inout State) {
     var activeOwners: [Int: String] = [:]
-    for slot in current.slots.values where slot.mode == .crossoverXInput {
+    for slot in current.slots.values where slot.mode == .wineXInput {
       if let playerSlot = slot.playerSlot {
         activeOwners[playerSlot] = slot.device.persistenceKey
       }
@@ -578,7 +578,7 @@ public final class XUSBControllerManager: @unchecked Sendable {
         Self.synchronizeSharedMemoryRoutingLocked(&current)
         return current.settings
       }
-      self.rebuildCrossoverControllers()
+      self.rebuildWineXInputControllers()
       self.synchronizeSharedMemoryRouting()
       try? settingsToSave.save(to: self.settingsURL)
       self.notifyChange()
@@ -604,7 +604,7 @@ public final class XUSBControllerManager: @unchecked Sendable {
         return current.settings
       }
       guard let settingsToSave else { return }
-      self.rebuildCrossoverControllers()
+      self.rebuildWineXInputControllers()
       self.synchronizeSharedMemoryRouting()
       try? settingsToSave.save(to: self.settingsURL)
       self.notifyChange()
@@ -613,7 +613,7 @@ public final class XUSBControllerManager: @unchecked Sendable {
 
   /// Replaces the active keyboard profile and re-attaches only keyboard-mode controllers.
   ///
-  /// Controllers currently using `.crossoverXInput` keep their USB sessions and player slots.
+  /// Controllers currently using `.wineXInput` keep their USB sessions and player slots.
   public func reloadProfile(_ profile: KeyboardProfile) throws {
     // Validate compilation before tearing down active sessions.
     _ = try profile.compile()
@@ -669,7 +669,7 @@ public final class XUSBControllerManager: @unchecked Sendable {
     bridge.setFlags(flags)
 
     var sourceSlotByPersistenceKey: [String: Int] = [:]
-    for slot in current.slots.values where slot.mode == .crossoverXInput {
+    for slot in current.slots.values where slot.mode == .wineXInput {
       guard let sourceSlot = slot.playerSlot else { continue }
       let key = slot.device.persistenceKey
       if let existing = sourceSlotByPersistenceKey[key] {
@@ -701,9 +701,9 @@ public final class XUSBControllerManager: @unchecked Sendable {
     }
   }
 
-  private func rebuildCrossoverControllers() {
+  private func rebuildWineXInputControllers() {
     let removed = state.withLock { current in
-      let targets = current.slots.values.filter { $0.mode == .crossoverXInput }
+      let targets = current.slots.values.filter { $0.mode == .wineXInput }
       for slot in targets {
         current.slots.removeValue(forKey: slot.id)
       }
@@ -758,7 +758,7 @@ public final class XUSBControllerManager: @unchecked Sendable {
       for id in staleIDs {
         guard let slot = current.slots.removeValue(forKey: id) else { continue }
         current.failedDevices.removeValue(forKey: id)
-        if slot.mode == .crossoverXInput && !current.settings.autoReassignSlots {
+        if slot.mode == .wineXInput && !current.settings.autoReassignSlots {
           // Sticky: the disconnected controller keeps its source slot reserved.
           current.playerSlots.releaseLeavingReservation(id)
         } else {
@@ -833,7 +833,7 @@ public final class XUSBControllerManager: @unchecked Sendable {
       case .keyboard:
         output = try KeyboardOutput(profile: plan.profile)
         assignedPlayerSlot = nil
-      case .crossoverXInput:
+      case .wineXInput:
         let bridge: SharedMemoryBridge
         if let existingBridge = plan.existingBridge {
           bridge = existingBridge
@@ -847,14 +847,14 @@ public final class XUSBControllerManager: @unchecked Sendable {
             result = current.playerSlots.assignSticky(
               id,
               persistenceKey: device.persistenceKey,
-              mode: .crossoverXInput,
+              mode: .wineXInput,
               enabled: true,
               allowDisplace: false
             )
           } else {
             result = current.playerSlots.assign(
               id,
-              mode: .crossoverXInput,
+              mode: .wineXInput,
               enabled: true,
               preferredSlot: allowDisplace ? plan.preferredSlot : nil
             )
@@ -970,7 +970,7 @@ public final class XUSBControllerManager: @unchecked Sendable {
           return nil
         }
         current.failedDevices.removeValue(forKey: id)
-        if slot.mode == .crossoverXInput && !current.settings.autoReassignSlots {
+        if slot.mode == .wineXInput && !current.settings.autoReassignSlots {
           // Keep the sticky reservation so the same physical controller reclaims its slot.
           current.playerSlots.releaseLeavingReservation(id)
         } else {

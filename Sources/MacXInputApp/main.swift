@@ -19,7 +19,7 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
   private var latestWineFeedback = WineFeedbackSnapshot()
   private var lastWineHeartbeatChange: Date?
   private var wineFeedbackTimer: Timer?
-  private var bottleHealthReports: [BottleHealthReport] = []
+  private var bottleHealthReports: [WinePrefixHealthReport] = []
   private var bundledBridgeSource: BundledBridgeDLLSource?
   private var lastBottleHealthCheck: Date?
   private let bottleHealthCheckInterval: TimeInterval = 10
@@ -95,14 +95,14 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
           return false
         }
         let title = isUpdateOnly
-          ? "⚠ CrossOver Bridge Update: \(report.bottleName) — \(report.summary)"
-          : "⚠ CrossOver Bridge Issue: \(report.bottleName) — \(report.summary)"
+          ? "⚠ CrossOver Bridge Update: \(report.prefixName) — \(report.summary)"
+          : "⚠ CrossOver Bridge Issue: \(report.prefixName) — \(report.summary)"
         let warningItem = NSMenuItem(
           title: title,
           action: nil,
           keyEquivalent: ""
         )
-        warningItem.toolTip = report.bottlePath
+        warningItem.toolTip = report.prefixPath
         warningItem.submenu = makeBottleIssueMenu(for: report)
         menu.addItem(warningItem)
       }
@@ -199,7 +199,7 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     switch snapshot.outputMode {
     case .keyboard:
       return "Keyboard"
-    case .crossoverXInput:
+    case .wineXInput:
       if let playerSlot = snapshot.playerSlot {
         return "XInput P\(playerSlot + 1)"
       }
@@ -207,11 +207,11 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
   }
 
-  private func makeBottleIssueMenu(for report: BottleHealthReport) -> NSMenu {
+  private func makeBottleIssueMenu(for report: WinePrefixHealthReport) -> NSMenu {
     let submenu = NSMenu()
 
     let bottleItem = NSMenuItem(
-      title: "Bottle: \(report.bottlePath)",
+      title: "Bottle: \(report.prefixPath)",
       action: nil,
       keyEquivalent: ""
     )
@@ -230,16 +230,16 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     if bundledBridgeSource != nil {
       let reinstallItem = NSMenuItem(
-        title: "Reinstall Bridge in \"\(report.bottleName)\"...",
+        title: "Reinstall Bridge in \"\(report.prefixName)\"...",
         action: #selector(confirmReinstallBridge(_:)),
         keyEquivalent: ""
       )
       reinstallItem.target = self
-      reinstallItem.representedObject = report.bottlePath
+      reinstallItem.representedObject = report.prefixPath
       submenu.addItem(reinstallItem)
     } else {
       let unavailableItem = NSMenuItem(
-        title: "Bundled bridge DLLs unavailable — run ./Scripts/install-wine-dll.sh install \"\(report.bottleName)\"",
+        title: "Bundled bridge DLLs unavailable — run ./Scripts/install-wine-dll.sh install \"\(report.prefixName)\"",
         action: nil,
         keyEquivalent: ""
       )
@@ -285,7 +285,7 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     crossoverItem.target = self
     crossoverItem.representedObject = snapshot.id
     crossoverItem.tag = 1
-    crossoverItem.state = snapshot.outputMode == .crossoverXInput ? .on : .off
+    crossoverItem.state = snapshot.outputMode == .wineXInput ? .on : .off
     submenu.addItem(crossoverItem)
 
     submenu.addItem(.separator())
@@ -524,8 +524,8 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
       return
     }
     lastBottleHealthCheck = now
-    bottleHealthReports = BottleHealthChecker.inspectAllInstalledBottles(
-      in: BottleHealthChecker.defaultBottlesDirectory(),
+    bottleHealthReports = WinePrefixHealthChecker.inspectAllInstalledPrefixes(
+      crossOverBottlesDirectory: WinePrefixHealthChecker.defaultCrossOverBottlesDirectory(),
       expectedBridgeSha256: bundledBridgeSource?.bridgeDllSha256
     )
   }
@@ -536,10 +536,10 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     NSApp.activate(ignoringOtherApps: true)
 
-    let plan: BottleBridgeInstallPlan
+    let plan: WinePrefixInstallPlan
     do {
-      plan = try BottleBridgeInstaller.makeInstallPlan(
-        bottleURL: URL(fileURLWithPath: bottlePath, isDirectory: true),
+      plan = try WinePrefixBridgeInstaller.makeInstallPlan(
+        prefixURL: URL(fileURLWithPath: bottlePath, isDirectory: true),
         source: source
       )
     } catch {
@@ -552,7 +552,7 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     let confirmation = NSAlert()
-    confirmation.messageText = "Reinstall MacXInput Bridge in \"\(plan.bottleName)\"?"
+    confirmation.messageText = "Reinstall MacXInput Bridge in \"\(plan.prefixName)\"?"
     confirmation.informativeText = plan.confirmationSummary
     confirmation.alertStyle = .warning
     confirmation.addButton(withTitle: "Reinstall Bridge")
@@ -560,14 +560,14 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     guard confirmation.runModal() == .alertFirstButtonReturn else { return }
 
     do {
-      let postReport = try BottleBridgeInstaller.apply(plan)
+      let postReport = try WinePrefixBridgeInstaller.apply(plan)
       refreshBottleHealth(force: true)
       updateStatusIcon()
       if postReport.isHealthy {
         let alert = NSAlert()
         alert.messageText = "MacXInput Bridge Reinstalled"
         alert.informativeText =
-          "Reinstalled the MacXInput bridge in:\n\(postReport.bottlePath)\n\nRestart CrossOver and any running games for the changes to take effect."
+          "Reinstalled the MacXInput bridge in:\n\(postReport.prefixPath)\n\nRestart CrossOver and any running games for the changes to take effect."
         alert.alertStyle = .informational
         alert.runModal()
       } else {
@@ -592,7 +592,7 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
   @objc private func selectControllerMode(_ sender: NSMenuItem) {
     guard let id = sender.representedObject as? ControllerID else { return }
-    let mode: OutputMode = sender.tag == 1 ? .crossoverXInput : .keyboard
+    let mode: OutputMode = sender.tag == 1 ? .wineXInput : .keyboard
     manager.setOutputMode(mode, for: id)
   }
 

@@ -216,16 +216,16 @@ struct ControllerSettingsTests {
     let settings = ControllerSettings(
       defaultOutputMode: .keyboard,
       outputModes: [
-        "045E:028E:if=0:sn=ABC123": .crossoverXInput,
+        "045E:028E:if=0:sn=ABC123": .wineXInput,
         "045E:028E:if=0:sn=DEF456": .keyboard,
-        "045E:028E:if=0": .crossoverXInput,
+        "045E:028E:if=0": .wineXInput,
       ]
     )
 
     try settings.save(to: url)
     let loaded = try ControllerSettings.load(from: url)
     #expect(loaded == settings)
-    #expect(loaded.outputMode(forPersistenceKey: "045E:028E:if=0:sn=ABC123") == .crossoverXInput)
+    #expect(loaded.outputMode(forPersistenceKey: "045E:028E:if=0:sn=ABC123") == .wineXInput)
     #expect(loaded.outputMode(forPersistenceKey: "045E:028E:if=0:sn=DEF456") == .keyboard)
   }
 
@@ -237,16 +237,16 @@ struct ControllerSettingsTests {
 
     let partial = try JSONDecoder().decode(
       ControllerSettings.self,
-      from: Data(#"{"outputModes":{"045E:028E:if=0":"crossoverXInput"}}"#.utf8)
+      from: Data(#"{"outputModes":{"045E:028E:if=0":"wineXInput"}}"#.utf8)
     )
     #expect(partial.defaultOutputMode == .keyboard)
-    #expect(partial.outputModes["045E:028E:if=0"] == .crossoverXInput)
+    #expect(partial.outputModes["045E:028E:if=0"] == .wineXInput)
 
     let missingOutputModes = try JSONDecoder().decode(
       ControllerSettings.self,
-      from: Data(#"{"defaultOutputMode":"crossoverXInput"}"#.utf8)
+      from: Data(#"{"defaultOutputMode":"wineXInput"}"#.utf8)
     )
-    #expect(missingOutputModes.defaultOutputMode == .crossoverXInput)
+    #expect(missingOutputModes.defaultOutputMode == .wineXInput)
     #expect(missingOutputModes.outputModes.isEmpty)
   }
 
@@ -268,23 +268,23 @@ struct OutputModeResolutionTests {
 
     let persisted = ControllerSettings(
       defaultOutputMode: .keyboard,
-      outputModes: [key: .crossoverXInput]
+      outputModes: [key: .wineXInput]
     )
     #expect(
       XUSBControllerManager.resolveOutputMode(
         for: device,
         settings: persisted,
         sessionOverrides: [:]
-      ) == .crossoverXInput
+      ) == .wineXInput
     )
 
-    let defaultOnly = ControllerSettings(defaultOutputMode: .crossoverXInput)
+    let defaultOnly = ControllerSettings(defaultOutputMode: .wineXInput)
     #expect(
       XUSBControllerManager.resolveOutputMode(
         for: device,
         settings: defaultOnly,
         sessionOverrides: [:]
-      ) == .crossoverXInput
+      ) == .wineXInput
     )
 
     #expect(
@@ -306,7 +306,7 @@ struct OutputModeResolutionTests {
     let secondID = ControllerID(device: second)
     let settings = ControllerSettings(
       defaultOutputMode: .keyboard,
-      outputModes: [first.persistenceKey: .crossoverXInput]
+      outputModes: [first.persistenceKey: .wineXInput]
     )
     let overrides: [ControllerID: OutputMode] = [firstID: .keyboard]
 
@@ -322,7 +322,7 @@ struct OutputModeResolutionTests {
         for: second,
         settings: settings,
         sessionOverrides: overrides
-      ) == .crossoverXInput
+      ) == .wineXInput
     )
   }
 }
@@ -335,12 +335,12 @@ struct PlayerSlotAllocatorTests {
     let ids = (0..<5).map { ControllerID(locationID: UInt32($0 + 1), interfaceNumber: 0) }
 
     for index in 0..<4 {
-      #expect(allocator.assign(ids[index], mode: .crossoverXInput) == index)
+      #expect(allocator.assign(ids[index], mode: .wineXInput) == index)
     }
     #expect(allocator.usedSlots == Set(0..<4))
 
     // Boundary: a 5th crossover controller cannot be assigned.
-    #expect(allocator.assign(ids[4], mode: .crossoverXInput) == nil)
+    #expect(allocator.assign(ids[4], mode: .wineXInput) == nil)
     #expect(allocator.assignedSlot(for: ids[4]) == nil)
 
     // Switching one controller to keyboard frees its slot.
@@ -349,7 +349,7 @@ struct PlayerSlotAllocatorTests {
     #expect(allocator.usedSlots == Set(1..<4))
 
     // The waiting 5th controller can now reuse the freed slot.
-    #expect(allocator.assign(ids[4], mode: .crossoverXInput) == 0)
+    #expect(allocator.assign(ids[4], mode: .wineXInput) == 0)
     #expect(allocator.usedSlots == Set(0..<4))
   }
 
@@ -361,7 +361,7 @@ struct PlayerSlotAllocatorTests {
 
     #expect(allocator.assign(keyboardID, mode: .keyboard) == nil)
     #expect(allocator.usedSlots.isEmpty)
-    #expect(allocator.assign(crossoverID, mode: .crossoverXInput) == 0)
+    #expect(allocator.assign(crossoverID, mode: .wineXInput) == 0)
     #expect(allocator.assignedSlot(for: keyboardID) == nil)
   }
 
@@ -370,8 +370,8 @@ struct PlayerSlotAllocatorTests {
     var allocator = PlayerSlotAllocator()
     let id = ControllerID(locationID: 20, interfaceNumber: 0)
 
-    #expect(allocator.assign(id, mode: .crossoverXInput) == 0)
-    #expect(allocator.assign(id, mode: .crossoverXInput) == 0)
+    #expect(allocator.assign(id, mode: .wineXInput) == 0)
+    #expect(allocator.assign(id, mode: .wineXInput) == 0)
     #expect(allocator.usedSlots == [0])
   }
 }
@@ -460,8 +460,8 @@ struct SharedMemoryBridgeTests {
   }
 }
 
-@Suite("BottleHealthChecker Tests")
-struct BottleHealthCheckerTests {
+@Suite("WinePrefixHealthChecker Tests")
+struct WinePrefixHealthCheckerTests {
   private var fm: FileManager { .default }
 
   private func createBottle() throws -> URL {
@@ -476,6 +476,12 @@ struct BottleHealthCheckerTests {
       at: bottle.appendingPathComponent("drive_c/windows/system32", isDirectory: true),
       withIntermediateDirectories: true
     )
+    let dosdevices = bottle.appendingPathComponent("dosdevices", isDirectory: true)
+    try fm.createDirectory(at: dosdevices, withIntermediateDirectories: true)
+    let zDrive = dosdevices.appendingPathComponent("z:")
+    if !fm.fileExists(atPath: zDrive.path) && (try? fm.destinationOfSymbolicLink(atPath: zDrive.path)) == nil {
+      try fm.createSymbolicLink(atPath: zDrive.path, withDestinationPath: "/")
+    }
   }
 
   private func system32(_ bottle: URL) -> URL {
@@ -486,7 +492,7 @@ struct BottleHealthCheckerTests {
   private func installLayout(at bottle: URL, mode: String) throws -> String {
     let bridgeContents = "BRIDGE"
     let bridgeSHA = Self.sha256(bridgeContents)
-    for name in BottleHealthChecker.bridgeDLLNames {
+    for name in WinePrefixHealthChecker.bridgeDLLNames {
       try bridgeContents.write(
         to: system32(bottle).appendingPathComponent(name),
         atomically: true,
@@ -495,7 +501,7 @@ struct BottleHealthCheckerTests {
     }
 
     let fallbackContents = "WINE_FALLBACK"
-    let fallbackURL = system32(bottle).appendingPathComponent(BottleHealthChecker.fallbackDLLName)
+    let fallbackURL = system32(bottle).appendingPathComponent(WinePrefixHealthChecker.fallbackDLLName)
     var fallbackTarget: String?
     var fallbackSHA: String?
 
@@ -520,7 +526,7 @@ struct BottleHealthCheckerTests {
       target: fallbackTarget,
       fallbackSHA: fallbackSHA
     )
-    try writeUserReg(at: bottle, overrides: BottleHealthChecker.dllOverrideNames)
+    try writeUserReg(at: bottle, overrides: WinePrefixHealthChecker.dllOverrideNames)
     return bridgeSHA
   }
 
@@ -541,7 +547,7 @@ struct BottleHealthCheckerTests {
       "fallbackSha256": fallbackSHAValue,
     ]
     let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
-    try data.write(to: bottle.appendingPathComponent(BottleHealthChecker.manifestName))
+    try data.write(to: bottle.appendingPathComponent(WinePrefixHealthChecker.manifestName))
   }
 
   private func writeUserReg(at bottle: URL, overrides: [String]) throws {
@@ -570,7 +576,7 @@ struct BottleHealthCheckerTests {
     defer { try? fm.removeItem(at: bottle) }
     try installLayout(at: bottle, mode: "symlink")
 
-    let report = BottleHealthChecker.inspectBottle(at: bottle)
+    let report = WinePrefixHealthChecker.inspectPrefix(at: bottle)
     #expect(report.status == .healthy)
     #expect(report.isInstalled)
     #expect(report.isHealthy)
@@ -583,7 +589,7 @@ struct BottleHealthCheckerTests {
     defer { try? fm.removeItem(at: bottle) }
     try installLayout(at: bottle, mode: "copy")
 
-    let report = BottleHealthChecker.inspectBottle(at: bottle)
+    let report = WinePrefixHealthChecker.inspectPrefix(at: bottle)
     #expect(report.status == .healthy)
   }
 
@@ -593,10 +599,10 @@ struct BottleHealthCheckerTests {
     defer { try? fm.removeItem(at: bottle) }
     try installLayout(at: bottle, mode: "none")
 
-    let report = BottleHealthChecker.inspectBottle(at: bottle)
+    let report = WinePrefixHealthChecker.inspectPrefix(at: bottle)
     #expect(report.status == .healthy)
     #expect(!fm.fileExists(
-      atPath: system32(bottle).appendingPathComponent(BottleHealthChecker.fallbackDLLName).path
+      atPath: system32(bottle).appendingPathComponent(WinePrefixHealthChecker.fallbackDLLName).path
     ))
   }
 
@@ -605,7 +611,7 @@ struct BottleHealthCheckerTests {
     let bottle = try createBottle()
     defer { try? fm.removeItem(at: bottle) }
 
-    let report = BottleHealthChecker.inspectBottle(at: bottle)
+    let report = WinePrefixHealthChecker.inspectPrefix(at: bottle)
     #expect(report.status == .notInstalled)
     #expect(!report.isInstalled)
     #expect(!report.isHealthy)
@@ -624,7 +630,7 @@ struct BottleHealthCheckerTests {
       encoding: .utf8
     )
 
-    let report = BottleHealthChecker.inspectBottle(at: bottle)
+    let report = WinePrefixHealthChecker.inspectPrefix(at: bottle)
     #expect(report.issues.contains(.modifiedBridgeDLL("xinput1_4.dll")))
   }
 
@@ -636,7 +642,7 @@ struct BottleHealthCheckerTests {
 
     try fm.removeItem(at: system32(bottle).appendingPathComponent("xinput1_3.dll"))
 
-    let report = BottleHealthChecker.inspectBottle(at: bottle)
+    let report = WinePrefixHealthChecker.inspectPrefix(at: bottle)
     #expect(report.issues.contains(.missingBridgeDLL("xinput1_3.dll")))
   }
 
@@ -648,8 +654,8 @@ struct BottleHealthCheckerTests {
 
     try fm.removeItem(at: bottle.appendingPathComponent("wine-xinput1_4.dll"))
 
-    let report = BottleHealthChecker.inspectBottle(at: bottle)
-    #expect(report.issues.contains(.brokenFallbackSymlink(BottleHealthChecker.fallbackDLLName)))
+    let report = WinePrefixHealthChecker.inspectPrefix(at: bottle)
+    #expect(report.issues.contains(.brokenFallbackSymlink(WinePrefixHealthChecker.fallbackDLLName)))
   }
 
   @Test("Missing fallback DLL is detected")
@@ -659,11 +665,11 @@ struct BottleHealthCheckerTests {
     try installLayout(at: bottle, mode: "symlink")
 
     try fm.removeItem(
-      at: system32(bottle).appendingPathComponent(BottleHealthChecker.fallbackDLLName)
+      at: system32(bottle).appendingPathComponent(WinePrefixHealthChecker.fallbackDLLName)
     )
 
-    let report = BottleHealthChecker.inspectBottle(at: bottle)
-    #expect(report.issues.contains(.missingFallbackDLL(BottleHealthChecker.fallbackDLLName)))
+    let report = WinePrefixHealthChecker.inspectPrefix(at: bottle)
+    #expect(report.issues.contains(.missingFallbackDLL(WinePrefixHealthChecker.fallbackDLLName)))
   }
 
   @Test("Missing user.reg DllOverride is detected")
@@ -673,7 +679,7 @@ struct BottleHealthCheckerTests {
     try installLayout(at: bottle, mode: "symlink")
     try writeUserReg(at: bottle, overrides: ["xinput1_4", "xinput1_3"])
 
-    let report = BottleHealthChecker.inspectBottle(at: bottle)
+    let report = WinePrefixHealthChecker.inspectPrefix(at: bottle)
     #expect(report.issues.contains(.missingDllOverride("xinput9_1_0")))
     #expect(!report.issues.contains(.missingDllOverride("xinput1_4")))
   }
@@ -683,12 +689,12 @@ struct BottleHealthCheckerTests {
     let bottle = try createBottle()
     defer { try? fm.removeItem(at: bottle) }
     try "{ not valid json".write(
-      to: bottle.appendingPathComponent(BottleHealthChecker.manifestName),
+      to: bottle.appendingPathComponent(WinePrefixHealthChecker.manifestName),
       atomically: true,
       encoding: .utf8
     )
 
-    let report = BottleHealthChecker.inspectBottle(at: bottle)
+    let report = WinePrefixHealthChecker.inspectPrefix(at: bottle)
     #expect(report.isInstalled)
     #expect(!report.isHealthy)
     #expect(report.issues.contains { issue in
@@ -698,7 +704,7 @@ struct BottleHealthCheckerTests {
   }
 
   @Test("inspectAllInstalledBottles reports only bottles with metadata")
-  func inspectAllInstalledBottles() throws {
+  func inspectAllInstalledPrefixes() throws {
     let root = fm.temporaryDirectory
       .appendingPathComponent("MacXInputBottleRoot-\(UUID().uuidString)", isDirectory: true)
     defer { try? fm.removeItem(at: root) }
@@ -710,9 +716,13 @@ struct BottleHealthCheckerTests {
     let notInstalled = root.appendingPathComponent("NotInstalled", isDirectory: true)
     try prepareBottle(at: notInstalled)
 
-    let reports = BottleHealthChecker.inspectAllInstalledBottles(in: root)
+    let registryURL = root.appendingPathComponent("registry.json")
+    let reports = WinePrefixHealthChecker.inspectAllInstalledPrefixes(
+      crossOverBottlesDirectory: root,
+      registryURL: registryURL
+    )
     #expect(reports.count == 1)
-    #expect(reports.first?.bottleName == "Installed")
+    #expect(reports.first?.prefixName == "Installed")
     #expect(reports.first?.status == .healthy)
   }
 }
@@ -722,7 +732,7 @@ struct PlayerSlotAndPersistenceTests {
   @Test("Persists enabledStates and preferredPlayerSlots with legacy JSON compatibility")
   func persistsEnabledAndPreferredSlot() throws {
     // Legacy JSON without new keys must still decode cleanly
-    let legacyJSON = Data(#"{"defaultOutputMode":"keyboard","outputModes":{"3507:000B:if=0":"crossoverXInput"}}"#.utf8)
+    let legacyJSON = Data(#"{"defaultOutputMode":"keyboard","outputModes":{"3507:000B:if=0":"wineXInput"}}"#.utf8)
     let legacy = try JSONDecoder().decode(ControllerSettings.self, from: legacyJSON)
     #expect(legacy.isEnabled(forPersistenceKey: "3507:000B:if=0") == true)
     #expect(legacy.preferredPlayerSlot(forPersistenceKey: "3507:000B:if=0") == nil)
@@ -733,7 +743,7 @@ struct PlayerSlotAndPersistenceTests {
     defer { try? FileManager.default.removeItem(at: tmpURL) }
 
     var settings = ControllerSettings()
-    settings.setOutputMode(.crossoverXInput, forPersistenceKey: "38D2:1013:if=3")
+    settings.setOutputMode(.wineXInput, forPersistenceKey: "38D2:1013:if=3")
     settings.setEnabled(false, forPersistenceKey: "38D2:1013:if=3")
     settings.setPreferredPlayerSlot(0, forPersistenceKey: "38D2:1013:if=3")
     settings.setPreferredPlayerSlot(3, forPersistenceKey: "3507:000B:if=0")
@@ -761,40 +771,40 @@ struct PlayerSlotAndPersistenceTests {
     let c4 = ControllerID(locationID: 5, interfaceNumber: 0)
 
     // Auto assigns 0 then 1
-    #expect(allocator.assign(c0, mode: .crossoverXInput, enabled: true, preferredSlot: nil) == (0, nil))
-    #expect(allocator.assign(c1, mode: .crossoverXInput, enabled: true, preferredSlot: nil) == (1, nil))
+    #expect(allocator.assign(c0, mode: .wineXInput, enabled: true, preferredSlot: nil) == (0, nil))
+    #expect(allocator.assign(c1, mode: .wineXInput, enabled: true, preferredSlot: nil) == (1, nil))
 
     // c1 requests P1 (slot 0) -> swaps with c0
-    let swapResult = allocator.assign(c1, mode: .crossoverXInput, enabled: true, preferredSlot: 0)
+    let swapResult = allocator.assign(c1, mode: .wineXInput, enabled: true, preferredSlot: 0)
     #expect(swapResult.slot == 0)
     #expect(swapResult.displacedID == c0)
     #expect(allocator.assignedSlot(for: c1) == 0)
     #expect(allocator.assignedSlot(for: c0) == 1)
 
     // Disabling c1 releases slot 0 immediately
-    let disableResult = allocator.assign(c1, mode: .crossoverXInput, enabled: false, preferredSlot: 0)
+    let disableResult = allocator.assign(c1, mode: .wineXInput, enabled: false, preferredSlot: 0)
     #expect(disableResult.slot == nil)
     #expect(allocator.assignedSlot(for: c1) == nil)
     #expect(allocator.assignedSlot(for: c0) == 1)
 
     // New controller c2 takes free slot 0
-    #expect(allocator.assign(c2, mode: .crossoverXInput, enabled: true, preferredSlot: 0) == (0, nil))
+    #expect(allocator.assign(c2, mode: .wineXInput, enabled: true, preferredSlot: 0) == (0, nil))
 
     // c3 (no previous slot) requests slot 0 -> pushes c2 to lowest free slot (2)
-    let pushResult = allocator.assign(c3, mode: .crossoverXInput, enabled: true, preferredSlot: 0)
+    let pushResult = allocator.assign(c3, mode: .wineXInput, enabled: true, preferredSlot: 0)
     #expect(pushResult.slot == 0)
     #expect(pushResult.displacedID == c2)
     #expect(allocator.assignedSlot(for: c3) == 0)
     #expect(allocator.assignedSlot(for: c2) == 2)
 
     // Fill remaining slot 3 with c1
-    #expect(allocator.assign(c1, mode: .crossoverXInput, enabled: true, preferredSlot: nil) == (3, nil))
+    #expect(allocator.assign(c1, mode: .wineXInput, enabled: true, preferredSlot: nil) == (3, nil))
 
     // All 4 slots full: Auto for c4 returns nil
-    #expect(allocator.assign(c4, mode: .crossoverXInput, enabled: true, preferredSlot: nil) == (nil, nil))
+    #expect(allocator.assign(c4, mode: .wineXInput, enabled: true, preferredSlot: nil) == (nil, nil))
 
     // Preferred slot 0 for c4 when full evicts c3
-    let evictResult = allocator.assign(c4, mode: .crossoverXInput, enabled: true, preferredSlot: 0)
+    let evictResult = allocator.assign(c4, mode: .wineXInput, enabled: true, preferredSlot: 0)
     #expect(evictResult.slot == 0)
     #expect(evictResult.displacedID == c3)
     #expect(allocator.assignedSlot(for: c4) == 0)
@@ -1158,7 +1168,7 @@ struct StickyPlayerSlotAllocatorTests {
     allocator.assignSticky(
       id,
       persistenceKey: key,
-      mode: .crossoverXInput,
+      mode: .wineXInput,
       enabled: true,
       allowDisplace: allowDisplace
     )
@@ -1349,6 +1359,12 @@ struct BottleOutdatedBridgeDetectionTests {
       at: bottle.appendingPathComponent("drive_c/windows/system32", isDirectory: true),
       withIntermediateDirectories: true
     )
+    let dosdevices = bottle.appendingPathComponent("dosdevices", isDirectory: true)
+    try fm.createDirectory(at: dosdevices, withIntermediateDirectories: true)
+    try fm.createSymbolicLink(
+      atPath: dosdevices.appendingPathComponent("z:").path,
+      withDestinationPath: "/"
+    )
     return bottle
   }
 
@@ -1363,7 +1379,7 @@ struct BottleOutdatedBridgeDetectionTests {
     mode: String = "none"
   ) throws -> String {
     let bridgeSHA = sha256(bridgeContents)
-    for name in BottleHealthChecker.bridgeDLLNames {
+    for name in WinePrefixHealthChecker.bridgeDLLNames {
       try bridgeContents.write(
         to: system32(bottle).appendingPathComponent(name),
         atomically: true,
@@ -1375,7 +1391,7 @@ struct BottleOutdatedBridgeDetectionTests {
     var fallbackSHA: String?
     if mode == "copy" {
       let contents = "WINE_FALLBACK"
-      let fallbackURL = system32(bottle).appendingPathComponent(BottleHealthChecker.fallbackDLLName)
+      let fallbackURL = system32(bottle).appendingPathComponent(WinePrefixHealthChecker.fallbackDLLName)
       try contents.write(to: fallbackURL, atomically: true, encoding: .utf8)
       fallbackSHA = sha256(contents)
     } else if mode == "symlink" {
@@ -1383,7 +1399,7 @@ struct BottleOutdatedBridgeDetectionTests {
       let source = bottle.appendingPathComponent("wine-fallback.dll")
       try contents.write(to: source, atomically: true, encoding: .utf8)
       try fm.createSymbolicLink(
-        atPath: system32(bottle).appendingPathComponent(BottleHealthChecker.fallbackDLLName).path,
+        atPath: system32(bottle).appendingPathComponent(WinePrefixHealthChecker.fallbackDLLName).path,
         withDestinationPath: source.path
       )
       fallbackTarget = source.path
@@ -1398,14 +1414,14 @@ struct BottleOutdatedBridgeDetectionTests {
       "fallbackSha256": fallbackSHA.map { $0 as Any } ?? NSNull(),
     ]
     let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
-    try data.write(to: bottle.appendingPathComponent(BottleHealthChecker.manifestName))
+    try data.write(to: bottle.appendingPathComponent(WinePrefixHealthChecker.manifestName))
 
     var lines = [
       "WINE REGISTRY Version 2",
       "",
       #"[Software\\Wine\\DllOverrides] 1700000000"#,
     ]
-    lines.append(contentsOf: BottleHealthChecker.dllOverrideNames.map {
+    lines.append(contentsOf: WinePrefixHealthChecker.dllOverrideNames.map {
       "\"\($0)\"=\"native,builtin\""
     })
     try (lines.joined(separator: "\n") + "\n").write(
@@ -1422,8 +1438,8 @@ struct BottleOutdatedBridgeDetectionTests {
     defer { try? fm.removeItem(at: bottle.deletingLastPathComponent()) }
     try installBridgeLayout(at: bottle, bridgeContents: "OLD_BRIDGE", mode: "symlink")
 
-    let implicit = BottleHealthChecker.inspectBottle(at: bottle)
-    let explicit = BottleHealthChecker.inspectBottle(at: bottle, expectedBridgeSha256: nil)
+    let implicit = WinePrefixHealthChecker.inspectPrefix(at: bottle)
+    let explicit = WinePrefixHealthChecker.inspectPrefix(at: bottle, expectedBridgeSha256: nil)
     #expect(implicit.status == .healthy)
     #expect(explicit.status == .healthy)
   }
@@ -1434,7 +1450,7 @@ struct BottleOutdatedBridgeDetectionTests {
     defer { try? fm.removeItem(at: bottle.deletingLastPathComponent()) }
     let bridgeSHA = try installBridgeLayout(at: bottle, bridgeContents: "BRIDGE", mode: "copy")
 
-    let report = BottleHealthChecker.inspectBottle(
+    let report = WinePrefixHealthChecker.inspectPrefix(
       at: bottle,
       expectedBridgeSha256: bridgeSHA.uppercased()
     )
@@ -1449,7 +1465,7 @@ struct BottleOutdatedBridgeDetectionTests {
     let newSHA = sha256("NEW_BRIDGE")
     #expect(oldSHA != newSHA)
 
-    let report = BottleHealthChecker.inspectBottle(
+    let report = WinePrefixHealthChecker.inspectPrefix(
       at: bottle,
       expectedBridgeSha256: newSHA
     )
@@ -1459,7 +1475,7 @@ struct BottleOutdatedBridgeDetectionTests {
       )
     )
     #expect(
-      BottleHealthIssue.outdatedBridgeDLL(installedSha256: oldSHA, expectedSha256: newSHA)
+      WinePrefixIssue.outdatedBridgeDLL(installedSha256: oldSHA, expectedSha256: newSHA)
         .description == "outdated bridge DLL (update available)"
     )
   }
@@ -1470,7 +1486,7 @@ struct BottleOutdatedBridgeDetectionTests {
     defer { try? fm.removeItem(at: bottle.deletingLastPathComponent()) }
     try installBridgeLayout(at: bottle, bridgeContents: "OLD_BRIDGE", mode: "none")
 
-    let report = BottleHealthChecker.inspectBottle(at: bottle, expectedBridgeSha256: "not-a-hash")
+    let report = WinePrefixHealthChecker.inspectPrefix(at: bottle, expectedBridgeSha256: "not-a-hash")
     #expect(report.status == .healthy)
   }
 
@@ -1487,7 +1503,7 @@ struct BottleOutdatedBridgeDetectionTests {
       encoding: .utf8
     )
 
-    let report = BottleHealthChecker.inspectBottle(
+    let report = WinePrefixHealthChecker.inspectPrefix(
       at: bottle,
       expectedBridgeSha256: newSHA
     )
@@ -1504,7 +1520,7 @@ struct BottleOutdatedBridgeDetectionTests {
     let bottle = try makeBottle()
     defer { try? fm.removeItem(at: bottle.deletingLastPathComponent()) }
 
-    let report = BottleHealthChecker.inspectBottle(
+    let report = WinePrefixHealthChecker.inspectPrefix(
       at: bottle,
       expectedBridgeSha256: sha256("NEW_BRIDGE")
     )
@@ -1524,18 +1540,27 @@ struct BottleOutdatedBridgeDetectionTests {
       at: installed.appendingPathComponent("drive_c/windows/system32", isDirectory: true),
       withIntermediateDirectories: true
     )
+    let dosdevices = installed.appendingPathComponent("dosdevices", isDirectory: true)
+    try fm.createDirectory(at: dosdevices, withIntermediateDirectories: true)
+    try fm.createSymbolicLink(
+      atPath: dosdevices.appendingPathComponent("z:").path,
+      withDestinationPath: "/"
+    )
     let oldSHA = try installBridgeLayout(at: installed, bridgeContents: "OLD_BRIDGE", mode: "none")
     let newSHA = sha256("NEW_BRIDGE")
+    let registryURL = root.appendingPathComponent("registry.json")
 
-    let oldReports = BottleHealthChecker.inspectAllInstalledBottles(
-      in: root,
+    let oldReports = WinePrefixHealthChecker.inspectAllInstalledPrefixes(
+      crossOverBottlesDirectory: root,
+      registryURL: registryURL,
       expectedBridgeSha256: oldSHA
     )
     #expect(oldReports.count == 1)
     #expect(oldReports.first?.status == .healthy)
 
-    let newReports = BottleHealthChecker.inspectAllInstalledBottles(
-      in: root,
+    let newReports = WinePrefixHealthChecker.inspectAllInstalledPrefixes(
+      crossOverBottlesDirectory: root,
+      registryURL: registryURL,
       expectedBridgeSha256: newSHA
     )
     #expect(newReports.count == 1)
@@ -1582,15 +1607,15 @@ struct BundledBridgeDLLSourceTests {
     try writeDLLs(
       at: directory,
       contents: Dictionary(
-        uniqueKeysWithValues: BottleHealthChecker.bridgeDLLNames.map { ($0, contents) }
+        uniqueKeysWithValues: WinePrefixHealthChecker.bridgeDLLNames.map { ($0, contents) }
       )
     )
 
     let source = try #require(BundledBridgeDLLSource.load(from: directory))
     #expect(source.directoryURL == directory)
     #expect(source.bridgeDllSha256 == sha256(contents))
-    #expect(Set(source.dllURLs.keys) == Set(BottleHealthChecker.bridgeDLLNames))
-    for name in BottleHealthChecker.bridgeDLLNames {
+    #expect(Set(source.dllURLs.keys) == Set(WinePrefixHealthChecker.bridgeDLLNames))
+    for name in WinePrefixHealthChecker.bridgeDLLNames {
       #expect(source.dllURLs[name] == directory.appendingPathComponent(name))
     }
   }
@@ -1600,7 +1625,7 @@ struct BundledBridgeDLLSourceTests {
     let directory = try makeDirectory()
     defer { try? fm.removeItem(at: directory) }
     var contents: [String: String] = [:]
-    for name in BottleHealthChecker.bridgeDLLNames.dropLast() {
+    for name in WinePrefixHealthChecker.bridgeDLLNames.dropLast() {
       contents[name] = "IDENTICAL_BRIDGE"
     }
     try writeDLLs(at: directory, contents: contents)
@@ -1613,7 +1638,7 @@ struct BundledBridgeDLLSourceTests {
     let directory = try makeDirectory()
     defer { try? fm.removeItem(at: directory) }
     var contents: [String: String] = [:]
-    for (index, name) in BottleHealthChecker.bridgeDLLNames.enumerated() {
+    for (index, name) in WinePrefixHealthChecker.bridgeDLLNames.enumerated() {
       contents[name] = "BRIDGE_VARIANT_\(index)"
     }
     try writeDLLs(at: directory, contents: contents)
@@ -1623,7 +1648,7 @@ struct BundledBridgeDLLSourceTests {
 }
 
 @Suite("Bottle Bridge Installer Tests")
-struct BottleBridgeInstallerTests {
+struct WinePrefixBridgeInstallerTests {
   private var fm: FileManager { .default }
 
   private func sha256(_ string: String) -> String {
@@ -1645,6 +1670,12 @@ struct BottleBridgeInstallerTests {
       at: bottle.appendingPathComponent("drive_c/windows/system32", isDirectory: true),
       withIntermediateDirectories: true
     )
+    let dosdevices = bottle.appendingPathComponent("dosdevices", isDirectory: true)
+    try fm.createDirectory(at: dosdevices, withIntermediateDirectories: true)
+    try fm.createSymbolicLink(
+      atPath: dosdevices.appendingPathComponent("z:").path,
+      withDestinationPath: "/"
+    )
     return bottle
   }
 
@@ -1658,7 +1689,7 @@ struct BottleBridgeInstallerTests {
   ) throws -> BundledBridgeDLLSource {
     let directory = root.appendingPathComponent("wine-dll", isDirectory: true)
     try fm.createDirectory(at: directory, withIntermediateDirectories: true)
-    for name in BottleHealthChecker.bridgeDLLNames {
+    for name in WinePrefixHealthChecker.bridgeDLLNames {
       try contents.write(
         to: directory.appendingPathComponent(name),
         atomically: true,
@@ -1678,7 +1709,7 @@ struct BottleBridgeInstallerTests {
 
   private func readManifest(_ bottle: URL) throws -> [String: Any] {
     let data = try Data(
-      contentsOf: bottle.appendingPathComponent(BottleHealthChecker.manifestName)
+      contentsOf: bottle.appendingPathComponent(WinePrefixHealthChecker.manifestName)
     )
     return try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
   }
@@ -1691,11 +1722,13 @@ struct BottleBridgeInstallerTests {
     let bottle = root.appendingPathComponent("BrokenBottle", isDirectory: true)
     try fm.createDirectory(at: bottle, withIntermediateDirectories: true)
 
-    #expect(throws: BottleBridgeInstallerError.invalidBottleDirectory(bottle.path)) {
-      _ = try BottleBridgeInstaller.makeInstallPlan(
-        bottleURL: bottle,
+    #expect(throws: WinePrefixBridgeInstallerError.invalidPrefixDirectory(bottle.path)) {
+      _ = try WinePrefixBridgeInstaller.makeInstallPlan(
+        prefixURL: bottle,
         source: source,
-        fallbackSource: nil
+        explicitFallbackPath: nil,
+        environment: [:],
+        homeDirectory: root
       )
     }
   }
@@ -1713,10 +1746,12 @@ struct BottleBridgeInstallerTests {
     )
     try writeFile("WINE_XINPUT14", to: fallbackSource)
 
-    let plan = try BottleBridgeInstaller.makeInstallPlan(
-      bottleURL: bottle,
+    let plan = try WinePrefixBridgeInstaller.makeInstallPlan(
+      prefixURL: bottle,
       source: source,
-      fallbackSource: fallbackSource
+      explicitFallbackPath: fallbackSource.path,
+      environment: [:],
+      homeDirectory: root
     )
     let summary = plan.confirmationSummary
 
@@ -1732,7 +1767,8 @@ struct BottleBridgeInstallerTests {
     #expect(summary.contains(plan.userRegURL.path))
     #expect(summary.contains(plan.manifestURL.path))
     #expect(summary.contains(".macxinput.bak"))
-    #expect(summary.contains("Restart CrossOver"))
+    #expect(summary.contains("Generic Wine Prefix"))
+    #expect(summary.contains("Restart Wine/CrossOver"))
   }
 
   @Test("Repair preserves existing backup byte-for-byte, preserves unrelated overrides, and reports healthy")
@@ -1766,16 +1802,18 @@ struct BottleBridgeInstallerTests {
     let fallbackSource = root.appendingPathComponent("wine-xinput1_4.dll")
     try writeFile("WINE_FALLBACK", to: fallbackSource)
 
-    let plan = try BottleBridgeInstaller.makeInstallPlan(
-      bottleURL: bottle,
+    let plan = try WinePrefixBridgeInstaller.makeInstallPlan(
+      prefixURL: bottle,
       source: source,
-      fallbackSource: fallbackSource
+      explicitFallbackPath: fallbackSource.path,
+      environment: [:],
+      homeDirectory: root
     )
-    let report = try BottleBridgeInstaller.apply(plan)
+    let report = try WinePrefixBridgeInstaller.apply(plan, registryURL: nil)
     #expect(report.status == .healthy)
 
     // Every bridge DLL is replaced with the bundled source.
-    for name in BottleHealthChecker.bridgeDLLNames {
+    for name in WinePrefixHealthChecker.bridgeDLLNames {
       #expect(try readFile(sys32.appendingPathComponent(name)) == "NEW_BRIDGE")
     }
 
@@ -1805,7 +1843,7 @@ struct BottleBridgeInstallerTests {
     #expect(updatedUserReg.contains(#""bar"="disabled""#))
     #expect(updatedUserReg.contains(#"[Software\\Wine\\Other]"#))
     #expect(updatedUserReg.contains(#""xinput1_4"="keepme""#))
-    for name in BottleHealthChecker.dllOverrideNames {
+    for name in WinePrefixHealthChecker.dllOverrideNames {
       #expect(
         updatedUserReg.components(separatedBy: "\"\(name)\"=\"native,builtin\"").count - 1 == 1
       )
@@ -1824,17 +1862,19 @@ struct BottleBridgeInstallerTests {
     let source = try makeSource(under: root, contents: "FRESH_BRIDGE")
     let sys32 = system32(bottle)
 
-    let plan = try BottleBridgeInstaller.makeInstallPlan(
-      bottleURL: bottle,
+    let plan = try WinePrefixBridgeInstaller.makeInstallPlan(
+      prefixURL: bottle,
       source: source,
-      fallbackSource: nil
+      explicitFallbackPath: nil,
+      environment: [:],
+      homeDirectory: root
     )
     #expect(plan.fallbackAction == .none)
 
-    let report = try BottleBridgeInstaller.apply(plan)
+    let report = try WinePrefixBridgeInstaller.apply(plan, registryURL: nil)
     #expect(report.status == .healthy)
 
-    for name in BottleHealthChecker.bridgeDLLNames {
+    for name in WinePrefixHealthChecker.bridgeDLLNames {
       #expect(try readFile(sys32.appendingPathComponent(name)) == "FRESH_BRIDGE")
       let absent = sys32.appendingPathComponent("\(name).macxinput.absent")
       #expect(fm.fileExists(atPath: absent.path))
@@ -1842,12 +1882,12 @@ struct BottleBridgeInstallerTests {
       #expect(!fm.fileExists(atPath: sys32.appendingPathComponent("\(name).macxinput.bak").path))
     }
 
-    let fallbackURL = sys32.appendingPathComponent(BottleHealthChecker.fallbackDLLName)
+    let fallbackURL = sys32.appendingPathComponent(WinePrefixHealthChecker.fallbackDLLName)
     #expect(!fm.fileExists(atPath: fallbackURL.path))
 
     let userReg = bottle.appendingPathComponent("user.reg")
     let userRegContents = try readFile(userReg)
-    let expectedOverrides = BottleHealthChecker.dllOverrideNames
+    let expectedOverrides = WinePrefixHealthChecker.dllOverrideNames
       .map { "\"\($0)\"=\"native,builtin\"" }
       .joined(separator: "\n")
     #expect(
@@ -1867,14 +1907,14 @@ struct BottleBridgeInstallerTests {
       + "  \"version\": 1\n"
       + "}\n"
     #expect(
-      try readFile(bottle.appendingPathComponent(BottleHealthChecker.manifestName))
+      try readFile(bottle.appendingPathComponent(WinePrefixHealthChecker.manifestName))
         == expectedManifest
     )
 
     // Re-applying keeps absent markers and never creates backups over them.
-    let secondReport = try BottleBridgeInstaller.apply(plan)
+    let secondReport = try WinePrefixBridgeInstaller.apply(plan, registryURL: nil)
     #expect(secondReport.status == .healthy)
-    for name in BottleHealthChecker.bridgeDLLNames {
+    for name in WinePrefixHealthChecker.bridgeDLLNames {
       #expect(fm.fileExists(
         atPath: sys32.appendingPathComponent("\(name).macxinput.absent").path
       ))
@@ -1897,17 +1937,19 @@ struct BottleBridgeInstallerTests {
     )
     try writeFile("WINE_SYMLINK_TARGET", to: fallbackSource)
 
-    let plan = try BottleBridgeInstaller.makeInstallPlan(
-      bottleURL: bottle,
+    let plan = try WinePrefixBridgeInstaller.makeInstallPlan(
+      prefixURL: bottle,
       source: source,
-      fallbackSource: fallbackSource
+      explicitFallbackPath: fallbackSource.path,
+      environment: [:],
+      homeDirectory: root
     )
     #expect(plan.fallbackAction == .symlink(target: fallbackSource))
 
-    let report = try BottleBridgeInstaller.apply(plan)
+    let report = try WinePrefixBridgeInstaller.apply(plan, registryURL: nil)
     #expect(report.status == .healthy)
 
-    let fallbackURL = system32(bottle).appendingPathComponent(BottleHealthChecker.fallbackDLLName)
+    let fallbackURL = system32(bottle).appendingPathComponent(WinePrefixHealthChecker.fallbackDLLName)
     #expect(
       try fm.destinationOfSymbolicLink(atPath: fallbackURL.path) == fallbackSource.path
     )
@@ -1926,17 +1968,19 @@ struct BottleBridgeInstallerTests {
     let backupURL = system32(bottle).appendingPathComponent("xinput1_4.dll.macxinput.bak")
     try writeFile("BACKUP_WINE_DLL", to: backupURL)
 
-    let plan = try BottleBridgeInstaller.makeInstallPlan(
-      bottleURL: bottle,
+    let plan = try WinePrefixBridgeInstaller.makeInstallPlan(
+      prefixURL: bottle,
       source: source,
-      fallbackSource: nil
+      explicitFallbackPath: nil,
+      environment: [:],
+      homeDirectory: root
     )
-    #expect(plan.fallbackAction == .copyFromBackup(backupURL: backupURL))
+    #expect(plan.fallbackAction == .copyFromFile(sourceURL: backupURL))
 
-    let report = try BottleBridgeInstaller.apply(plan)
+    let report = try WinePrefixBridgeInstaller.apply(plan, registryURL: nil)
     #expect(report.status == .healthy)
 
-    let fallbackURL = system32(bottle).appendingPathComponent(BottleHealthChecker.fallbackDLLName)
+    let fallbackURL = system32(bottle).appendingPathComponent(WinePrefixHealthChecker.fallbackDLLName)
     #expect(try readFile(fallbackURL) == "BACKUP_WINE_DLL")
     let manifest = try readManifest(bottle)
     #expect(manifest["fallbackMode"] as? String == "copy")
@@ -1951,17 +1995,19 @@ struct BottleBridgeInstallerTests {
     let bottle = try makeBottle(under: root)
     let source = try makeSource(under: root)
 
-    let plan = try BottleBridgeInstaller.makeInstallPlan(
-      bottleURL: bottle,
+    let plan = try WinePrefixBridgeInstaller.makeInstallPlan(
+      prefixURL: bottle,
       source: source,
-      fallbackSource: nil
+      explicitFallbackPath: nil,
+      environment: [:],
+      homeDirectory: root
     )
     #expect(plan.fallbackAction == .none)
 
-    let report = try BottleBridgeInstaller.apply(plan)
+    let report = try WinePrefixBridgeInstaller.apply(plan, registryURL: nil)
     #expect(report.status == .healthy)
 
-    let fallbackURL = system32(bottle).appendingPathComponent(BottleHealthChecker.fallbackDLLName)
+    let fallbackURL = system32(bottle).appendingPathComponent(WinePrefixHealthChecker.fallbackDLLName)
     #expect(!fm.fileExists(atPath: fallbackURL.path))
     let manifest = try readManifest(bottle)
     #expect(manifest["fallbackMode"] as? String == "none")
@@ -1969,46 +2015,738 @@ struct BottleBridgeInstallerTests {
     #expect(manifest["fallbackSha256"] is NSNull)
   }
 
-  @Test("resolveFallbackSource honors explicit, environment, and home precedence")
-  func resolveFallbackSourcePrecedence() throws {
+  @Test("resolveFallbackAction honors explicit and environment precedence")
+  func resolveFallbackActionPrecedence() throws {
     let root = try makeRoot()
     defer { try? fm.removeItem(at: root) }
+    let prefix = try makeBottle(under: root)
 
     let explicit = root.appendingPathComponent("explicit.dll")
     let envFile = root.appendingPathComponent("env.dll")
+    try writeFile("EXPLICIT", to: explicit)
+    try writeFile("ENV", to: envFile)
+
+    #expect(
+      WinePrefixBridgeInstaller.resolveFallbackAction(
+        for: prefix,
+        kind: .genericWinePrefix,
+        explicitFallbackPath: explicit.path,
+        environment: ["MACXINPUT_WINE_XINPUT14": envFile.path],
+        homeDirectory: root
+      ) == .symlink(target: explicit)
+    )
+    #expect(
+      WinePrefixBridgeInstaller.resolveFallbackAction(
+        for: prefix,
+        kind: .genericWinePrefix,
+        explicitFallbackPath: root.appendingPathComponent("missing.dll").path,
+        environment: ["MACXINPUT_WINE_XINPUT14": envFile.path],
+        homeDirectory: root
+      ) == .symlink(target: envFile)
+    )
+  }
+
+  @Test("resolveCrossOverFallbackSource checks the user Applications CrossOver install")
+  func resolveCrossOverFallbackSourceFindsHomeInstall() throws {
+    let root = try makeRoot()
+    defer { try? fm.removeItem(at: root) }
     let home = root.appendingPathComponent("home", isDirectory: true)
     let homeCandidate = home.appendingPathComponent(
       "Applications/CrossOver.app/Contents/SharedSupport/CrossOver/lib/wine/x86_64-windows/xinput1_4.dll"
     )
-    try writeFile("EXPLICIT", to: explicit)
-    try writeFile("ENV", to: envFile)
     try fm.createDirectory(
       at: homeCandidate.deletingLastPathComponent(),
       withIntermediateDirectories: true
     )
-    try writeFile("HOME", to: homeCandidate)
+    try writeFile("HOME_CROSSOVER", to: homeCandidate)
 
     #expect(
-      BottleBridgeInstaller.resolveFallbackSource(
-        explicitPath: explicit.path,
-        environment: ["MACXINPUT_WINE_XINPUT14": envFile.path],
-        homeDirectory: home
-      ) == explicit
-    )
-    #expect(
-      BottleBridgeInstaller.resolveFallbackSource(
-        explicitPath: root.appendingPathComponent("missing.dll").path,
-        environment: ["MACXINPUT_WINE_XINPUT14": envFile.path],
-        homeDirectory: home
-      ) == envFile
-    )
-    #expect(
-      BottleBridgeInstaller.resolveFallbackSource(
-        explicitPath: "",
-        environment: ["MACXINPUT_WINE_XINPUT14": ""],
+      WinePrefixBridgeInstaller.resolveCrossOverFallbackSource(
+        environment: [:],
         homeDirectory: home
       ) == homeCandidate
     )
   }
 }
+
+@Suite("WinePrefixRegistry Tests")
+struct WinePrefixRegistryTests {
+  private var fm: FileManager { .default }
+
+  private func makeRoot() throws -> URL {
+    let root = fm.temporaryDirectory
+      .appendingPathComponent("MacXInputRegistryTests-\(UUID().uuidString)", isDirectory: true)
+    try fm.createDirectory(at: root, withIntermediateDirectories: true)
+    return root
+  }
+
+  @Test("defaultRegistryURL honors environment override and default home path")
+  func defaultRegistryURL() {
+    let home = URL(fileURLWithPath: "/Users/example", isDirectory: true)
+    #expect(
+      WinePrefixRegistry.defaultRegistryURL(environment: [:], homeDirectory: home).path
+        == home.appendingPathComponent(".config/macxinput/wine-prefixes.json").path
+    )
+    #expect(
+      WinePrefixRegistry.defaultRegistryURL(
+        environment: ["MACXINPUT_WINE_PREFIXES_FILE": "/tmp/custom-prefixes.json"],
+        homeDirectory: home
+      ).path == "/tmp/custom-prefixes.json"
+    )
+    #expect(
+      WinePrefixRegistry.defaultRegistryURL(
+        environment: ["MACXINPUT_WINE_PREFIXES_FILE": "~/custom.json"],
+        homeDirectory: home
+      ).path == home.appendingPathComponent("custom.json").path
+    )
+  }
+
+  @Test("load on missing or malformed registry returns empty")
+  func loadMissingOrMalformedReturnsEmpty() throws {
+    let root = try makeRoot()
+    defer { try? fm.removeItem(at: root) }
+    let missing = root.appendingPathComponent("missing.json")
+    #expect(WinePrefixRegistry.load(from: missing).isEmpty)
+
+    let malformed = root.appendingPathComponent("malformed.json")
+    try Data("{ not valid json".utf8).write(to: malformed)
+    #expect(WinePrefixRegistry.load(from: malformed).isEmpty)
+  }
+
+  @Test("register deduplicates, normalizes, sorts, and writes versioned JSON")
+  func registerDeduplicatesAndSorts() throws {
+    let root = try makeRoot()
+    defer { try? fm.removeItem(at: root) }
+    let alpha = root.appendingPathComponent("Alpha", isDirectory: true)
+    let zeta = root.appendingPathComponent("Zeta", isDirectory: true)
+    try fm.createDirectory(at: alpha, withIntermediateDirectories: true)
+    try fm.createDirectory(at: zeta, withIntermediateDirectories: true)
+    let alias = root.appendingPathComponent("AlphaAlias", isDirectory: true)
+    try fm.createSymbolicLink(atPath: alias.path, withDestinationPath: alpha.path)
+
+    let registryURL = root.appendingPathComponent("config/wine-prefixes.json")
+    try WinePrefixRegistry.register(zeta, registryURL: registryURL)
+    try WinePrefixRegistry.register(alpha, registryURL: registryURL)
+    try WinePrefixRegistry.register(alias, registryURL: registryURL)
+
+    let normalizedAlpha = alpha.standardizedFileURL.resolvingSymlinksInPath()
+    let normalizedZeta = zeta.standardizedFileURL.resolvingSymlinksInPath()
+    let loaded = WinePrefixRegistry.load(from: registryURL)
+    #expect(loaded == [normalizedAlpha, normalizedZeta].sorted { $0.path < $1.path })
+
+    let data = try Data(contentsOf: registryURL)
+    #expect(data.last == UInt8(ascii: "\n"))
+    let object = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    #expect(object["version"] as? Int == 1)
+    #expect(object["prefixes"] as? [String] == loaded.map(\.path))
+  }
+
+  @Test("unregister removes normalized path and missing registry file is a no-op")
+  func unregisterRemovesAndMissingIsNoOp() throws {
+    let root = try makeRoot()
+    defer { try? fm.removeItem(at: root) }
+    let alpha = root.appendingPathComponent("Alpha", isDirectory: true)
+    let zeta = root.appendingPathComponent("Zeta", isDirectory: true)
+    try fm.createDirectory(at: alpha, withIntermediateDirectories: true)
+    try fm.createDirectory(at: zeta, withIntermediateDirectories: true)
+    let registryURL = root.appendingPathComponent("registry.json")
+    try WinePrefixRegistry.register(alpha, registryURL: registryURL)
+    try WinePrefixRegistry.register(zeta, registryURL: registryURL)
+
+    try WinePrefixRegistry.unregister(alpha, registryURL: registryURL)
+    let loaded = WinePrefixRegistry.load(from: registryURL)
+    #expect(loaded == [zeta.standardizedFileURL.resolvingSymlinksInPath()])
+
+    let missingRegistry = root.appendingPathComponent("missing/registry.json")
+    try WinePrefixRegistry.unregister(alpha, registryURL: missingRegistry)
+    #expect(!fm.fileExists(atPath: missingRegistry.path))
+  }
+}
+
+@Suite("WinePrefixHealthChecker Extended Tests")
+struct WinePrefixHealthCheckerExtendedTests {
+  private var fm: FileManager { .default }
+
+  private func makeRoot() throws -> URL {
+    let root = fm.temporaryDirectory
+      .appendingPathComponent("MacXInputPrefixHealthTests-\(UUID().uuidString)", isDirectory: true)
+    try fm.createDirectory(at: root, withIntermediateDirectories: true)
+    return root
+  }
+
+  @discardableResult
+  private func makePrefix(at prefix: URL, zDestination: String? = "/") throws -> URL {
+    try fm.createDirectory(
+      at: prefix.appendingPathComponent("drive_c/windows/system32", isDirectory: true),
+      withIntermediateDirectories: true
+    )
+    let dosdevices = prefix.appendingPathComponent("dosdevices", isDirectory: true)
+    try fm.createDirectory(at: dosdevices, withIntermediateDirectories: true)
+    if let zDestination {
+      try fm.createSymbolicLink(
+        atPath: dosdevices.appendingPathComponent("z:").path,
+        withDestinationPath: zDestination
+      )
+    }
+    return prefix
+  }
+
+  private func system32(_ prefix: URL) -> URL {
+    prefix.appendingPathComponent("drive_c/windows/system32", isDirectory: true)
+  }
+
+  private func sha256(_ string: String) -> String {
+    SHA256.hash(data: Data(string.utf8))
+      .map { String(format: "%02x", $0) }
+      .joined()
+  }
+
+  private func installLayout(at prefix: URL, bridgeContents: String = "BRIDGE") throws {
+    let bridgeSHA = sha256(bridgeContents)
+    for name in WinePrefixHealthChecker.bridgeDLLNames {
+      try bridgeContents.write(
+        to: system32(prefix).appendingPathComponent(name),
+        atomically: true,
+        encoding: .utf8
+      )
+    }
+    let manifest: [String: Any] = [
+      "version": 1,
+      "bridgeDllSha256": bridgeSHA,
+      "fallbackMode": "none",
+      "fallbackTarget": NSNull(),
+      "fallbackSha256": NSNull(),
+    ]
+    let data = try JSONSerialization.data(withJSONObject: manifest, options: [.sortedKeys])
+    try data.write(to: prefix.appendingPathComponent(WinePrefixHealthChecker.manifestName))
+
+    let lines = [
+      "WINE REGISTRY Version 2",
+      "",
+      #"[Software\\Wine\\DllOverrides] 1700000000"#,
+    ] + WinePrefixHealthChecker.dllOverrideNames.map { "\"\($0)\"=\"native,builtin\"" }
+    try (lines.joined(separator: "\n") + "\n").write(
+      to: prefix.appendingPathComponent("user.reg"),
+      atomically: true,
+      encoding: .utf8
+    )
+  }
+
+  @Test("prefixKind detects cxbottle.conf, bottles parent, and generic prefixes")
+  func prefixKindDetection() throws {
+    let root = try makeRoot()
+    defer { try? fm.removeItem(at: root) }
+    let bottlesDirectory = root.appendingPathComponent("Bottles", isDirectory: true)
+
+    let byParent = try makePrefix(at: bottlesDirectory.appendingPathComponent("ByParent", isDirectory: true))
+    #expect(
+      WinePrefixHealthChecker.prefixKind(at: byParent, crossOverBottlesDirectory: bottlesDirectory)
+        == .crossoverBottle
+    )
+
+    let byConfig = try makePrefix(at: root.appendingPathComponent("ByConfig", isDirectory: true))
+    try Data("<cxbottle/>".utf8).write(to: byConfig.appendingPathComponent("cxbottle.conf"))
+    #expect(
+      WinePrefixHealthChecker.prefixKind(at: byConfig, crossOverBottlesDirectory: bottlesDirectory)
+        == .crossoverBottle
+    )
+
+    let generic = try makePrefix(at: root.appendingPathComponent("Generic", isDirectory: true))
+    #expect(
+      WinePrefixHealthChecker.prefixKind(at: generic, crossOverBottlesDirectory: bottlesDirectory)
+        == .genericWinePrefix
+    )
+  }
+
+  @Test("Valid dosdevices/z: symlink to / is healthy")
+  func validZDriveAbsolute() throws {
+    let root = try makeRoot()
+    defer { try? fm.removeItem(at: root) }
+    let prefix = try makePrefix(at: root.appendingPathComponent("Prefix", isDirectory: true))
+    try installLayout(at: prefix)
+
+    let report = WinePrefixHealthChecker.inspectPrefix(
+      at: prefix,
+      crossOverBottlesDirectory: root
+    )
+    #expect(report.status == .healthy)
+  }
+
+  @Test("Relative dosdevices/z: target ../../.. resolving to / is healthy")
+  func validZDriveRelativeToRoot() throws {
+    let prefix = URL(
+      fileURLWithPath: "/tmp/macxinput-zrel-\(UUID().uuidString)",
+      isDirectory: true
+    )
+    defer { try? fm.removeItem(at: prefix) }
+    _ = try makePrefix(at: prefix, zDestination: "../../..")
+    try installLayout(at: prefix)
+
+    let report = WinePrefixHealthChecker.inspectPrefix(at: prefix)
+    #expect(report.status == .healthy)
+  }
+
+  @Test("Missing dosdevices/z: symlink is reported")
+  func missingZDriveSymlink() throws {
+    let root = try makeRoot()
+    defer { try? fm.removeItem(at: root) }
+    let prefix = try makePrefix(
+      at: root.appendingPathComponent("Prefix", isDirectory: true),
+      zDestination: nil
+    )
+    try installLayout(at: prefix)
+
+    let report = WinePrefixHealthChecker.inspectPrefix(at: prefix)
+    #expect(
+      report.issues.contains(
+        .invalidZDriveMapping("missing dosdevices/z: symlink (expected /)")
+      )
+    )
+    #expect(!report.isHealthy)
+  }
+
+  @Test("Wrong dosdevices/z: target is reported")
+  func wrongZDriveTarget() throws {
+    let root = try makeRoot()
+    defer { try? fm.removeItem(at: root) }
+    let prefix = try makePrefix(
+      at: root.appendingPathComponent("Prefix", isDirectory: true),
+      zDestination: "/tmp"
+    )
+    try installLayout(at: prefix)
+
+    let report = WinePrefixHealthChecker.inspectPrefix(at: prefix)
+    #expect(
+      report.issues.contains(
+        .invalidZDriveMapping("points to /tmp (expected /)")
+      )
+    )
+    #expect(!report.isHealthy)
+  }
+
+  @Test("discoverAllPrefixURLs merges CrossOver bottles and registered prefixes with dedup")
+  func discoverAllPrefixURLsMergesAndDeduplicates() throws {
+    let root = try makeRoot()
+    defer { try? fm.removeItem(at: root) }
+    let bottlesDirectory = root.appendingPathComponent("Bottles", isDirectory: true)
+    let alpha = try makePrefix(at: bottlesDirectory.appendingPathComponent("Alpha", isDirectory: true))
+    let generic = try makePrefix(at: root.appendingPathComponent("Zeta", isDirectory: true))
+    try fm.createDirectory(
+      at: bottlesDirectory.appendingPathComponent("NotAPrefix", isDirectory: true),
+      withIntermediateDirectories: true
+    )
+
+    let registryURL = root.appendingPathComponent("registry.json")
+    try WinePrefixRegistry.register(alpha, registryURL: registryURL)
+    try WinePrefixRegistry.register(generic, registryURL: registryURL)
+
+    let urls = WinePrefixHealthChecker.discoverAllPrefixURLs(
+      crossOverBottlesDirectory: bottlesDirectory,
+      registryURL: registryURL
+    )
+    #expect(urls.map(\.lastPathComponent) == ["Alpha", "Zeta"])
+    #expect(urls.count == 2)
+  }
+
+  @Test("inspectAllDiscoveredPrefixes includes notInstalled bottles while installed filters them")
+  func inspectAllDiscoveredAndInstalled() throws {
+    let root = try makeRoot()
+    defer { try? fm.removeItem(at: root) }
+    let bottlesDirectory = root.appendingPathComponent("Bottles", isDirectory: true)
+    let alpha = try makePrefix(at: bottlesDirectory.appendingPathComponent("Alpha", isDirectory: true))
+    try installLayout(at: alpha)
+    _ = try makePrefix(at: bottlesDirectory.appendingPathComponent("Beta", isDirectory: true))
+    let registryURL = root.appendingPathComponent("missing-registry.json")
+
+    let discovered = WinePrefixHealthChecker.inspectAllDiscoveredPrefixes(
+      crossOverBottlesDirectory: bottlesDirectory,
+      registryURL: registryURL
+    )
+    #expect(discovered.map(\.prefixName) == ["Alpha", "Beta"])
+    #expect(discovered[0].isHealthy)
+    #expect(discovered[0].kind == .crossoverBottle)
+    #expect(discovered[1].status == .notInstalled)
+
+    let installed = WinePrefixHealthChecker.inspectAllInstalledPrefixes(
+      crossOverBottlesDirectory: bottlesDirectory,
+      registryURL: registryURL
+    )
+    #expect(installed.map(\.prefixName) == ["Alpha"])
+  }
+}
+
+@Suite("WinePrefixBridgeInstaller Generic & Uninstall Tests")
+struct WinePrefixBridgeInstallerExtendedTests {
+  private var fm: FileManager { .default }
+
+  private func sha256(_ string: String) -> String {
+    SHA256.hash(data: Data(string.utf8))
+      .map { String(format: "%02x", $0) }
+      .joined()
+  }
+
+  private func makeRoot() throws -> URL {
+    let root = fm.temporaryDirectory
+      .appendingPathComponent("MacXInputPrefixInstallerTests-\(UUID().uuidString)", isDirectory: true)
+    try fm.createDirectory(at: root, withIntermediateDirectories: true)
+    return root
+  }
+
+  @discardableResult
+  private func makePrefix(at prefix: URL) throws -> URL {
+    try fm.createDirectory(
+      at: prefix.appendingPathComponent("drive_c/windows/system32", isDirectory: true),
+      withIntermediateDirectories: true
+    )
+    let dosdevices = prefix.appendingPathComponent("dosdevices", isDirectory: true)
+    try fm.createDirectory(at: dosdevices, withIntermediateDirectories: true)
+    let zDrive = dosdevices.appendingPathComponent("z:")
+    if !fm.fileExists(atPath: zDrive.path) && (try? fm.destinationOfSymbolicLink(atPath: zDrive.path)) == nil {
+      try fm.createSymbolicLink(atPath: zDrive.path, withDestinationPath: "/")
+    }
+    return prefix
+  }
+
+  private func system32(_ prefix: URL) -> URL {
+    prefix.appendingPathComponent("drive_c/windows/system32", isDirectory: true)
+  }
+
+  private func makeSource(
+    under root: URL,
+    contents: String = "NEW_BRIDGE"
+  ) throws -> BundledBridgeDLLSource {
+    let directory = root.appendingPathComponent("wine-dll", isDirectory: true)
+    try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+    for name in WinePrefixHealthChecker.bridgeDLLNames {
+      try contents.write(
+        to: directory.appendingPathComponent(name),
+        atomically: true,
+        encoding: .utf8
+      )
+    }
+    return try #require(BundledBridgeDLLSource.load(from: directory))
+  }
+
+  private func writeFile(_ contents: String, to url: URL) throws {
+    try contents.write(to: url, atomically: true, encoding: .utf8)
+  }
+
+  private func readFile(_ url: URL) throws -> String {
+    try String(contentsOf: url, encoding: .utf8)
+  }
+
+  private func makeFakeCrossOverHome(under root: URL) throws -> (home: URL, dllURL: URL) {
+    let home = root.appendingPathComponent("home", isDirectory: true)
+    let dllURL = home.appendingPathComponent(
+      "Applications/CrossOver.app/Contents/SharedSupport/CrossOver/lib/wine/x86_64-windows/xinput1_4.dll"
+    )
+    try fm.createDirectory(
+      at: dllURL.deletingLastPathComponent(),
+      withIntermediateDirectories: true
+    )
+    try writeFile("CROSSOVER_XINPUT14", to: dllURL)
+    return (home, dllURL)
+  }
+
+  @Test("Generic Wine prefix never auto-symlinks CrossOver.app even when it exists")
+  func genericPrefixNeverAutoLinksCrossOver() throws {
+    let root = try makeRoot()
+    defer { try? fm.removeItem(at: root) }
+    let prefix = try makePrefix(at: root.appendingPathComponent("Generic", isDirectory: true))
+    let source = try makeSource(under: root)
+    let (home, crossOverDLL) = try makeFakeCrossOverHome(under: root)
+    let bottlesDirectory = root.appendingPathComponent("Bottles", isDirectory: true)
+    let registryURL = root.appendingPathComponent("registry.json")
+
+    let plan = try WinePrefixBridgeInstaller.makeInstallPlan(
+      prefixURL: prefix,
+      source: source,
+      explicitFallbackPath: nil,
+      environment: [:],
+      homeDirectory: home,
+      crossOverBottlesDirectory: bottlesDirectory
+    )
+    #expect(plan.kind == .genericWinePrefix)
+    #expect(plan.fallbackAction == .none)
+
+    let report = try WinePrefixBridgeInstaller.apply(
+      plan,
+      registryURL: registryURL,
+      crossOverBottlesDirectory: bottlesDirectory
+    )
+    #expect(report.status == .healthy)
+    let fallbackURL = system32(prefix).appendingPathComponent(
+      WinePrefixHealthChecker.fallbackDLLName
+    )
+    #expect(!fm.fileExists(atPath: fallbackURL.path))
+    #expect((try? fm.destinationOfSymbolicLink(atPath: fallbackURL.path)) == nil)
+    #expect(fm.fileExists(atPath: crossOverDLL.path))
+  }
+
+  @Test("Generic Wine prefix with symlinked original DLL links fallback to resolved target")
+  func genericPrefixSymlinkedOriginal() throws {
+    let root = try makeRoot()
+    defer { try? fm.removeItem(at: root) }
+    let prefix = try makePrefix(at: root.appendingPathComponent("Generic", isDirectory: true))
+    let source = try makeSource(under: root)
+    let target = root.appendingPathComponent("linked-xinput1_4.dll")
+    try writeFile("LINKED_ORIGINAL", to: target)
+    try fm.createSymbolicLink(
+      atPath: system32(prefix).appendingPathComponent("xinput1_4.dll").path,
+      withDestinationPath: target.path
+    )
+    let bottlesDirectory = root.appendingPathComponent("Bottles", isDirectory: true)
+    let registryURL = root.appendingPathComponent("registry.json")
+    let resolvedTarget = target.standardizedFileURL.resolvingSymlinksInPath()
+
+    let plan = try WinePrefixBridgeInstaller.makeInstallPlan(
+      prefixURL: prefix,
+      source: source,
+      explicitFallbackPath: nil,
+      environment: [:],
+      homeDirectory: root,
+      crossOverBottlesDirectory: bottlesDirectory
+    )
+    #expect(plan.kind == .genericWinePrefix)
+    #expect(plan.fallbackAction == .symlink(target: resolvedTarget))
+
+    let report = try WinePrefixBridgeInstaller.apply(
+      plan,
+      registryURL: registryURL,
+      crossOverBottlesDirectory: bottlesDirectory
+    )
+    #expect(report.status == .healthy)
+    let fallbackURL = system32(prefix).appendingPathComponent(
+      WinePrefixHealthChecker.fallbackDLLName
+    )
+    #expect(
+      try fm.destinationOfSymbolicLink(atPath: fallbackURL.path) == resolvedTarget.path
+    )
+  }
+
+  @Test("Generic Wine prefix with regular original DLL copies its backup to fallback")
+  func genericPrefixRegularOriginal() throws {
+    let root = try makeRoot()
+    defer { try? fm.removeItem(at: root) }
+    let prefix = try makePrefix(at: root.appendingPathComponent("Generic", isDirectory: true))
+    let source = try makeSource(under: root)
+    let originalURL = system32(prefix).appendingPathComponent("xinput1_4.dll")
+    let backupURL = system32(prefix).appendingPathComponent("xinput1_4.dll.macxinput.bak")
+    try writeFile("ORIGINAL_XINPUT14", to: originalURL)
+    let bottlesDirectory = root.appendingPathComponent("Bottles", isDirectory: true)
+    let registryURL = root.appendingPathComponent("registry.json")
+
+    let plan = try WinePrefixBridgeInstaller.makeInstallPlan(
+      prefixURL: prefix,
+      source: source,
+      explicitFallbackPath: nil,
+      environment: [:],
+      homeDirectory: root,
+      crossOverBottlesDirectory: bottlesDirectory
+    )
+    #expect(plan.fallbackAction == .copyFromFile(sourceURL: backupURL))
+
+    let report = try WinePrefixBridgeInstaller.apply(
+      plan,
+      registryURL: registryURL,
+      crossOverBottlesDirectory: bottlesDirectory
+    )
+    #expect(report.status == .healthy)
+    let fallbackURL = system32(prefix).appendingPathComponent(
+      WinePrefixHealthChecker.fallbackDLLName
+    )
+    #expect(try readFile(fallbackURL) == "ORIGINAL_XINPUT14")
+    #expect(try readFile(backupURL) == "ORIGINAL_XINPUT14")
+    let manifestData = try Data(
+      contentsOf: prefix.appendingPathComponent(WinePrefixHealthChecker.manifestName)
+    )
+    let manifest = try #require(
+      JSONSerialization.jsonObject(with: manifestData) as? [String: Any]
+    )
+    #expect(manifest["fallbackMode"] as? String == "copy")
+    #expect(manifest["fallbackSha256"] as? String == sha256("ORIGINAL_XINPUT14"))
+  }
+
+  @Test("CrossOver bottle auto-symlinks CrossOver.app xinput1_4.dll")
+  func crossoverBottleAutoLinksCrossOver() throws {
+    let root = try makeRoot()
+    defer { try? fm.removeItem(at: root) }
+    let bottlesDirectory = root.appendingPathComponent("Bottles", isDirectory: true)
+    let prefix = try makePrefix(
+      at: bottlesDirectory.appendingPathComponent("GameBottle", isDirectory: true)
+    )
+    let source = try makeSource(under: root)
+    let (home, crossOverDLL) = try makeFakeCrossOverHome(under: root)
+    let registryURL = root.appendingPathComponent("registry.json")
+
+    let plan = try WinePrefixBridgeInstaller.makeInstallPlan(
+      prefixURL: prefix,
+      source: source,
+      explicitFallbackPath: nil,
+      environment: [:],
+      homeDirectory: home,
+      crossOverBottlesDirectory: bottlesDirectory
+    )
+    #expect(plan.kind == .crossoverBottle)
+    #expect(plan.fallbackAction == .symlink(target: crossOverDLL))
+
+    let report = try WinePrefixBridgeInstaller.apply(
+      plan,
+      registryURL: registryURL,
+      crossOverBottlesDirectory: bottlesDirectory
+    )
+    #expect(report.status == .healthy)
+    let fallbackURL = system32(prefix).appendingPathComponent(
+      WinePrefixHealthChecker.fallbackDLLName
+    )
+    #expect(
+      try fm.destinationOfSymbolicLink(atPath: fallbackURL.path) == crossOverDLL.path
+    )
+  }
+
+  @Test("resolvePrefixURL resolves direct prefixes and wrapper app bundles")
+  func resolvePrefixURLCases() throws {
+    let root = try makeRoot()
+    defer { try? fm.removeItem(at: root) }
+
+    let direct = try makePrefix(at: root.appendingPathComponent("Direct", isDirectory: true))
+    #expect(WinePrefixBridgeInstaller.resolvePrefixURL(from: direct) == direct)
+
+    let wrapper = root.appendingPathComponent("Game.app", isDirectory: true)
+    let inner = try makePrefix(
+      at: wrapper.appendingPathComponent("Contents/SharedSupport/prefix", isDirectory: true)
+    )
+    #expect(WinePrefixBridgeInstaller.resolvePrefixURL(from: wrapper) == inner)
+
+    let plain = root.appendingPathComponent("Plain", isDirectory: true)
+    try fm.createDirectory(at: plain, withIntermediateDirectories: true)
+    #expect(WinePrefixBridgeInstaller.resolvePrefixURL(from: plain) == nil)
+  }
+
+  @Test("Uninstall restores backups, removes markers/files, strips overrides, unregisters")
+  func uninstallRestoresAndCleansUp() throws {
+    let root = try makeRoot()
+    defer { try? fm.removeItem(at: root) }
+    let bottlesDirectory = root.appendingPathComponent("Bottles", isDirectory: true)
+    let prefix = try makePrefix(
+      at: bottlesDirectory.appendingPathComponent("UninstallBottle", isDirectory: true)
+    )
+    let source = try makeSource(under: root)
+    let sys32 = system32(prefix)
+    try writeFile("ORIGINAL_14", to: sys32.appendingPathComponent("xinput1_4.dll"))
+
+    let userReg = prefix.appendingPathComponent("user.reg")
+    let originalUserReg = [
+      "WINE REGISTRY Version 2",
+      "",
+      #"[Software\\Wine\\DllOverrides] 1700000000"#,
+      #""foo"="native""#,
+      #""oldgame"="native,builtin""#,
+      "",
+      #"[Software\\Wine\\Other]"#,
+      #""xinput1_4"="keepme""#,
+    ].joined(separator: "\n") + "\n"
+    try writeFile(originalUserReg, to: userReg)
+
+    let fallbackSource = root.appendingPathComponent("wine-xinput1_4.dll")
+    try writeFile("WINE_FALLBACK", to: fallbackSource)
+    let registryURL = root.appendingPathComponent("registry.json")
+
+    let installPlan = try WinePrefixBridgeInstaller.makeInstallPlan(
+      prefixURL: prefix,
+      source: source,
+      explicitFallbackPath: fallbackSource.path,
+      environment: [:],
+      homeDirectory: root,
+      crossOverBottlesDirectory: bottlesDirectory
+    )
+    #expect(installPlan.kind == .crossoverBottle)
+    let installReport = try WinePrefixBridgeInstaller.apply(
+      installPlan,
+      registryURL: registryURL,
+      crossOverBottlesDirectory: bottlesDirectory
+    )
+    #expect(installReport.status == .healthy)
+    let normalizedPrefix = prefix.standardizedFileURL.resolvingSymlinksInPath().path
+    #expect(
+      WinePrefixRegistry.load(from: registryURL).contains {
+        $0.standardizedFileURL.resolvingSymlinksInPath().path == normalizedPrefix
+      }
+    )
+
+    let uninstallPlan = try WinePrefixBridgeInstaller.makeUninstallPlan(
+      prefixURL: prefix,
+      crossOverBottlesDirectory: bottlesDirectory
+    )
+    #expect(uninstallPlan.prefixName == "UninstallBottle")
+    #expect(uninstallPlan.kind == .crossoverBottle)
+    let byName = Dictionary(
+      uniqueKeysWithValues: uninstallPlan.dllActions.map { ($0.name, $0) }
+    )
+    #expect(
+      byName["xinput1_4.dll"]?.kind
+        == .restoreBackup(
+          backupURL: sys32.appendingPathComponent("xinput1_4.dll.macxinput.bak")
+        )
+    )
+    #expect(
+      byName["xinput1_3.dll"]?.kind
+        == .removeInstalled(
+          absentMarkerURL: sys32.appendingPathComponent("xinput1_3.dll.macxinput.absent")
+        )
+    )
+    #expect(
+      byName["xinput9_1_0.dll"]?.kind
+        == .removeInstalled(
+          absentMarkerURL: sys32.appendingPathComponent("xinput9_1_0.dll.macxinput.absent")
+        )
+    )
+    let summary = uninstallPlan.confirmationSummary
+    #expect(summary.contains("UninstallBottle"))
+    #expect(summary.contains(prefix.path))
+    #expect(summary.contains(installPlan.fallbackDestinationURL.path))
+    #expect(summary.contains(uninstallPlan.manifestURL.path))
+    #expect(summary.contains(userReg.path))
+
+    let uninstallReport = try WinePrefixBridgeInstaller.apply(
+      uninstallPlan,
+      registryURL: registryURL,
+      crossOverBottlesDirectory: bottlesDirectory
+    )
+    #expect(uninstallReport.status == .notInstalled)
+    #expect(!uninstallReport.isInstalled)
+
+    #expect(try readFile(sys32.appendingPathComponent("xinput1_4.dll")) == "ORIGINAL_14")
+    #expect(
+      !fm.fileExists(
+        atPath: sys32.appendingPathComponent("xinput1_4.dll.macxinput.bak").path
+      )
+    )
+    #expect(!fm.fileExists(atPath: sys32.appendingPathComponent("xinput1_3.dll").path))
+    #expect(
+      !fm.fileExists(
+        atPath: sys32.appendingPathComponent("xinput1_3.dll.macxinput.absent").path
+      )
+    )
+    #expect(!fm.fileExists(atPath: sys32.appendingPathComponent("xinput9_1_0.dll").path))
+    #expect(
+      !fm.fileExists(
+        atPath: sys32.appendingPathComponent("xinput9_1_0.dll.macxinput.absent").path
+      )
+    )
+    #expect(!fm.fileExists(atPath: installPlan.fallbackDestinationURL.path))
+    #expect(!fm.fileExists(atPath: uninstallPlan.manifestURL.path))
+
+    let updatedReg = try readFile(userReg)
+    #expect(updatedReg.contains(#""foo"="native""#))
+    #expect(updatedReg.contains(#""oldgame"="native,builtin""#))
+    #expect(updatedReg.contains(#"[Software\\Wine\\Other]"#))
+    #expect(updatedReg.contains(#""xinput1_4"="keepme""#))
+    for name in WinePrefixHealthChecker.dllOverrideNames {
+      #expect(!updatedReg.contains("\"\(name)\"=\"native,builtin\""))
+    }
+    #expect(WinePrefixRegistry.load(from: registryURL).isEmpty)
+  }
+}
+
 
