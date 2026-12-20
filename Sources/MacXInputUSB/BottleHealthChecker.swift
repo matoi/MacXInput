@@ -9,6 +9,7 @@ public enum BottleHealthIssue: Equatable, Sendable, CustomStringConvertible {
   case missingFallbackDLL(String)
   case brokenFallbackSymlink(String)
   case missingDllOverride(String)
+  case outdatedBridgeDLL(installedSha256: String, expectedSha256: String)
 
   public var description: String {
     switch self {
@@ -24,6 +25,8 @@ public enum BottleHealthIssue: Equatable, Sendable, CustomStringConvertible {
       return "broken fallback symlink: \(name)"
     case .missingDllOverride(let name):
       return "missing DllOverride: \(name)"
+    case .outdatedBridgeDLL:
+      return "outdated bridge DLL (update available)"
     }
   }
 }
@@ -117,7 +120,10 @@ public enum BottleHealthChecker {
   }
 
   /// Inspects a single bottle. Returns `.notInstalled` when no bridge metadata exists.
-  public static func inspectBottle(at bottleURL: URL) -> BottleHealthReport {
+  public static func inspectBottle(
+    at bottleURL: URL,
+    expectedBridgeSha256: String? = nil
+  ) -> BottleHealthReport {
     let fileManager = FileManager.default
     let bottlePath = bottleURL.path
     let bottleName = bottleURL.lastPathComponent
@@ -129,6 +135,15 @@ public enum BottleHealthChecker {
         bottleName: bottleName,
         status: .notInstalled
       )
+    }
+
+    let normalizedExpectedHash: String?
+    if let rawExpected = expectedBridgeSha256,
+       rawExpected.count == 64,
+       rawExpected.allSatisfy(\.isHexDigit) {
+      normalizedExpectedHash = rawExpected.lowercased()
+    } else {
+      normalizedExpectedHash = nil
     }
 
     let manifest: Manifest
@@ -186,6 +201,17 @@ public enum BottleHealthChecker {
       }
     }
 
+    if let expectedBridgeHash,
+       let normalizedExpectedHash,
+       normalizedExpectedHash != expectedBridgeHash {
+      issues.append(
+        .outdatedBridgeDLL(
+          installedSha256: expectedBridgeHash,
+          expectedSha256: normalizedExpectedHash
+        )
+      )
+    }
+
     if let fallbackMode, fallbackMode != .none {
       let fallbackURL = system32.appendingPathComponent(fallbackDLLName)
       let exists = fileManager.fileExists(atPath: fallbackURL.path)
@@ -208,7 +234,10 @@ public enum BottleHealthChecker {
   }
 
   /// Inspects every bottle under `bottlesDirectory` that has bridge metadata.
-  public static func inspectAllInstalledBottles(in bottlesDirectory: URL) -> [BottleHealthReport] {
+  public static func inspectAllInstalledBottles(
+    in bottlesDirectory: URL,
+    expectedBridgeSha256: String? = nil
+  ) -> [BottleHealthReport] {
     let fileManager = FileManager.default
     guard let entries = try? fileManager.contentsOfDirectory(
       at: bottlesDirectory,
@@ -225,7 +254,9 @@ public enum BottleHealthChecker {
 
       let manifestURL = entry.appendingPathComponent(manifestName)
       guard fileManager.fileExists(atPath: manifestURL.path) else { continue }
-      reports.append(inspectBottle(at: entry))
+      reports.append(
+        inspectBottle(at: entry, expectedBridgeSha256: expectedBridgeSha256)
+      )
     }
 
     return reports.sorted {
@@ -237,7 +268,7 @@ public enum BottleHealthChecker {
     (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil
   }
 
-  private static func sha256Hex(of url: URL) -> String? {
+  public static func sha256Hex(of url: URL) -> String? {
     guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]) else {
       return nil
     }

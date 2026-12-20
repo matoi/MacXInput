@@ -1331,3 +1331,684 @@ struct WineSessionActivityTrackerTests {
   }
 }
 
+@Suite("Bottle Outdated Bridge Detection Tests")
+struct BottleOutdatedBridgeDetectionTests {
+  private var fm: FileManager { .default }
+
+  private func sha256(_ string: String) -> String {
+    SHA256.hash(data: Data(string.utf8))
+      .map { String(format: "%02x", $0) }
+      .joined()
+  }
+
+  private func makeBottle(name: String = "Bottle") throws -> URL {
+    let bottle = fm.temporaryDirectory
+      .appendingPathComponent("MacXInputOutdatedTests-\(UUID().uuidString)", isDirectory: true)
+      .appendingPathComponent(name, isDirectory: true)
+    try fm.createDirectory(
+      at: bottle.appendingPathComponent("drive_c/windows/system32", isDirectory: true),
+      withIntermediateDirectories: true
+    )
+    return bottle
+  }
+
+  private func system32(_ bottle: URL) -> URL {
+    bottle.appendingPathComponent("drive_c/windows/system32", isDirectory: true)
+  }
+
+  @discardableResult
+  private func installBridgeLayout(
+    at bottle: URL,
+    bridgeContents: String = "BRIDGE",
+    mode: String = "none"
+  ) throws -> String {
+    let bridgeSHA = sha256(bridgeContents)
+    for name in BottleHealthChecker.bridgeDLLNames {
+      try bridgeContents.write(
+        to: system32(bottle).appendingPathComponent(name),
+        atomically: true,
+        encoding: .utf8
+      )
+    }
+
+    var fallbackTarget: String?
+    var fallbackSHA: String?
+    if mode == "copy" {
+      let contents = "WINE_FALLBACK"
+      let fallbackURL = system32(bottle).appendingPathComponent(BottleHealthChecker.fallbackDLLName)
+      try contents.write(to: fallbackURL, atomically: true, encoding: .utf8)
+      fallbackSHA = sha256(contents)
+    } else if mode == "symlink" {
+      let contents = "WINE_FALLBACK"
+      let source = bottle.appendingPathComponent("wine-fallback.dll")
+      try contents.write(to: source, atomically: true, encoding: .utf8)
+      try fm.createSymbolicLink(
+        atPath: system32(bottle).appendingPathComponent(BottleHealthChecker.fallbackDLLName).path,
+        withDestinationPath: source.path
+      )
+      fallbackTarget = source.path
+      fallbackSHA = sha256(contents)
+    }
+
+    let object: [String: Any] = [
+      "version": 1,
+      "bridgeDllSha256": bridgeSHA,
+      "fallbackMode": mode,
+      "fallbackTarget": fallbackTarget.map { $0 as Any } ?? NSNull(),
+      "fallbackSha256": fallbackSHA.map { $0 as Any } ?? NSNull(),
+    ]
+    let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+    try data.write(to: bottle.appendingPathComponent(BottleHealthChecker.manifestName))
+
+    var lines = [
+      "WINE REGISTRY Version 2",
+      "",
+      #"[Software\\Wine\\DllOverrides] 1700000000"#,
+    ]
+    lines.append(contentsOf: BottleHealthChecker.dllOverrideNames.map {
+      "\"\($0)\"=\"native,builtin\""
+    })
+    try (lines.joined(separator: "\n") + "\n").write(
+      to: bottle.appendingPathComponent("user.reg"),
+      atomically: true,
+      encoding: .utf8
+    )
+    return bridgeSHA
+  }
+
+  @Test("Nil expected hash leaves an older manifest-installed bottle healthy")
+  func nilExpectedHashStaysHealthy() throws {
+    let bottle = try makeBottle()
+    defer { try? fm.removeItem(at: bottle.deletingLastPathComponent()) }
+    try installBridgeLayout(at: bottle, bridgeContents: "OLD_BRIDGE", mode: "symlink")
+
+    let implicit = BottleHealthChecker.inspectBottle(at: bottle)
+    let explicit = BottleHealthChecker.inspectBottle(at: bottle, expectedBridgeSha256: nil)
+    #expect(implicit.status == .healthy)
+    #expect(explicit.status == .healthy)
+  }
+
+  @Test("Uppercase expected hash matching manifest is healthy")
+  func matchingUppercaseExpectedHashIsHealthy() throws {
+    let bottle = try makeBottle()
+    defer { try? fm.removeItem(at: bottle.deletingLastPathComponent()) }
+    let bridgeSHA = try installBridgeLayout(at: bottle, bridgeContents: "BRIDGE", mode: "copy")
+
+    let report = BottleHealthChecker.inspectBottle(
+      at: bottle,
+      expectedBridgeSha256: bridgeSHA.uppercased()
+    )
+    #expect(report.status == .healthy)
+  }
+
+  @Test("Different expected hash reports outdated bridge DLL")
+  func outdatedBridgeIsReported() throws {
+    let bottle = try makeBottle()
+    defer { try? fm.removeItem(at: bottle.deletingLastPathComponent()) }
+    let oldSHA = try installBridgeLayout(at: bottle, bridgeContents: "OLD_BRIDGE", mode: "none")
+    let newSHA = sha256("NEW_BRIDGE")
+    #expect(oldSHA != newSHA)
+
+    let report = BottleHealthChecker.inspectBottle(
+      at: bottle,
+      expectedBridgeSha256: newSHA
+    )
+    #expect(
+      report.issues.contains(
+        .outdatedBridgeDLL(installedSha256: oldSHA, expectedSha256: newSHA)
+      )
+    )
+    #expect(
+      BottleHealthIssue.outdatedBridgeDLL(installedSha256: oldSHA, expectedSha256: newSHA)
+        .description == "outdated bridge DLL (update available)"
+    )
+  }
+
+  @Test("Malformed expected hash is ignored")
+  func malformedExpectedHashIsIgnored() throws {
+    let bottle = try makeBottle()
+    defer { try? fm.removeItem(at: bottle.deletingLastPathComponent()) }
+    try installBridgeLayout(at: bottle, bridgeContents: "OLD_BRIDGE", mode: "none")
+
+    let report = BottleHealthChecker.inspectBottle(at: bottle, expectedBridgeSha256: "not-a-hash")
+    #expect(report.status == .healthy)
+  }
+
+  @Test("Overwritten DLL and outdated manifest report both issues")
+  func modifiedAndOutdatedBothReported() throws {
+    let bottle = try makeBottle()
+    defer { try? fm.removeItem(at: bottle.deletingLastPathComponent()) }
+    let oldSHA = try installBridgeLayout(at: bottle, bridgeContents: "OLD_BRIDGE", mode: "none")
+    let newSHA = sha256("NEW_BRIDGE")
+
+    try "TAMPERED".write(
+      to: system32(bottle).appendingPathComponent("xinput1_3.dll"),
+      atomically: true,
+      encoding: .utf8
+    )
+
+    let report = BottleHealthChecker.inspectBottle(
+      at: bottle,
+      expectedBridgeSha256: newSHA
+    )
+    #expect(report.issues.contains(.modifiedBridgeDLL("xinput1_3.dll")))
+    #expect(
+      report.issues.contains(
+        .outdatedBridgeDLL(installedSha256: oldSHA, expectedSha256: newSHA)
+      )
+    )
+  }
+
+  @Test("Not-installed bottle stays notInstalled even with expected hash")
+  func notInstalledBottleRemainsNotInstalled() throws {
+    let bottle = try makeBottle()
+    defer { try? fm.removeItem(at: bottle.deletingLastPathComponent()) }
+
+    let report = BottleHealthChecker.inspectBottle(
+      at: bottle,
+      expectedBridgeSha256: sha256("NEW_BRIDGE")
+    )
+    #expect(report.status == .notInstalled)
+    #expect(!report.isInstalled)
+    #expect(report.issues.isEmpty)
+  }
+
+  @Test("inspectAllInstalledBottles propagates expected bridge hash")
+  func inspectAllPropagatesExpectedHash() throws {
+    let root = fm.temporaryDirectory
+      .appendingPathComponent("MacXInputOutdatedRoot-\(UUID().uuidString)", isDirectory: true)
+    defer { try? fm.removeItem(at: root) }
+
+    let installed = root.appendingPathComponent("Installed", isDirectory: true)
+    try fm.createDirectory(
+      at: installed.appendingPathComponent("drive_c/windows/system32", isDirectory: true),
+      withIntermediateDirectories: true
+    )
+    let oldSHA = try installBridgeLayout(at: installed, bridgeContents: "OLD_BRIDGE", mode: "none")
+    let newSHA = sha256("NEW_BRIDGE")
+
+    let oldReports = BottleHealthChecker.inspectAllInstalledBottles(
+      in: root,
+      expectedBridgeSha256: oldSHA
+    )
+    #expect(oldReports.count == 1)
+    #expect(oldReports.first?.status == .healthy)
+
+    let newReports = BottleHealthChecker.inspectAllInstalledBottles(
+      in: root,
+      expectedBridgeSha256: newSHA
+    )
+    #expect(newReports.count == 1)
+    #expect(
+      newReports.first?.issues.contains(
+        .outdatedBridgeDLL(installedSha256: oldSHA, expectedSha256: newSHA)
+      ) == true
+    )
+  }
+}
+
+@Suite("Bundled Bridge DLL Source Tests")
+struct BundledBridgeDLLSourceTests {
+  private var fm: FileManager { .default }
+
+  private func makeDirectory() throws -> URL {
+    let directory = fm.temporaryDirectory
+      .appendingPathComponent("MacXInputBundledBridgeTests-\(UUID().uuidString)", isDirectory: true)
+    try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+    return directory
+  }
+
+  private func writeDLLs(at directory: URL, contents: [String: String]) throws {
+    for (name, content) in contents {
+      try content.write(
+        to: directory.appendingPathComponent(name),
+        atomically: true,
+        encoding: .utf8
+      )
+    }
+  }
+
+  private func sha256(_ string: String) -> String {
+    SHA256.hash(data: Data(string.utf8))
+      .map { String(format: "%02x", $0) }
+      .joined()
+  }
+
+  @Test("Valid directory with three identical DLLs loads with matching SHA-256")
+  func loadsValidDirectory() throws {
+    let directory = try makeDirectory()
+    defer { try? fm.removeItem(at: directory) }
+    let contents = "IDENTICAL_BRIDGE"
+    try writeDLLs(
+      at: directory,
+      contents: Dictionary(
+        uniqueKeysWithValues: BottleHealthChecker.bridgeDLLNames.map { ($0, contents) }
+      )
+    )
+
+    let source = try #require(BundledBridgeDLLSource.load(from: directory))
+    #expect(source.directoryURL == directory)
+    #expect(source.bridgeDllSha256 == sha256(contents))
+    #expect(Set(source.dllURLs.keys) == Set(BottleHealthChecker.bridgeDLLNames))
+    for name in BottleHealthChecker.bridgeDLLNames {
+      #expect(source.dllURLs[name] == directory.appendingPathComponent(name))
+    }
+  }
+
+  @Test("Missing one DLL returns nil")
+  func missingDLLReturnsNil() throws {
+    let directory = try makeDirectory()
+    defer { try? fm.removeItem(at: directory) }
+    var contents: [String: String] = [:]
+    for name in BottleHealthChecker.bridgeDLLNames.dropLast() {
+      contents[name] = "IDENTICAL_BRIDGE"
+    }
+    try writeDLLs(at: directory, contents: contents)
+
+    #expect(BundledBridgeDLLSource.load(from: directory) == nil)
+  }
+
+  @Test("Mismatched DLL contents return nil")
+  func mismatchedDLLsReturnNil() throws {
+    let directory = try makeDirectory()
+    defer { try? fm.removeItem(at: directory) }
+    var contents: [String: String] = [:]
+    for (index, name) in BottleHealthChecker.bridgeDLLNames.enumerated() {
+      contents[name] = "BRIDGE_VARIANT_\(index)"
+    }
+    try writeDLLs(at: directory, contents: contents)
+
+    #expect(BundledBridgeDLLSource.load(from: directory) == nil)
+  }
+}
+
+@Suite("Bottle Bridge Installer Tests")
+struct BottleBridgeInstallerTests {
+  private var fm: FileManager { .default }
+
+  private func sha256(_ string: String) -> String {
+    SHA256.hash(data: Data(string.utf8))
+      .map { String(format: "%02x", $0) }
+      .joined()
+  }
+
+  private func makeRoot() throws -> URL {
+    let root = fm.temporaryDirectory
+      .appendingPathComponent("MacXInputInstallerTests-\(UUID().uuidString)", isDirectory: true)
+    try fm.createDirectory(at: root, withIntermediateDirectories: true)
+    return root
+  }
+
+  private func makeBottle(named name: String = "TestBottle", under root: URL) throws -> URL {
+    let bottle = root.appendingPathComponent(name, isDirectory: true)
+    try fm.createDirectory(
+      at: bottle.appendingPathComponent("drive_c/windows/system32", isDirectory: true),
+      withIntermediateDirectories: true
+    )
+    return bottle
+  }
+
+  private func system32(_ bottle: URL) -> URL {
+    bottle.appendingPathComponent("drive_c/windows/system32", isDirectory: true)
+  }
+
+  private func makeSource(
+    under root: URL,
+    contents: String = "NEW_BRIDGE"
+  ) throws -> BundledBridgeDLLSource {
+    let directory = root.appendingPathComponent("wine-dll", isDirectory: true)
+    try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+    for name in BottleHealthChecker.bridgeDLLNames {
+      try contents.write(
+        to: directory.appendingPathComponent(name),
+        atomically: true,
+        encoding: .utf8
+      )
+    }
+    return try #require(BundledBridgeDLLSource.load(from: directory))
+  }
+
+  private func writeFile(_ contents: String, to url: URL) throws {
+    try contents.write(to: url, atomically: true, encoding: .utf8)
+  }
+
+  private func readFile(_ url: URL) throws -> String {
+    try String(contentsOf: url, encoding: .utf8)
+  }
+
+  private func readManifest(_ bottle: URL) throws -> [String: Any] {
+    let data = try Data(
+      contentsOf: bottle.appendingPathComponent(BottleHealthChecker.manifestName)
+    )
+    return try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+  }
+
+  @Test("makeInstallPlan rejects bottle missing system32 directory")
+  func invalidBottleDirectory() throws {
+    let root = try makeRoot()
+    defer { try? fm.removeItem(at: root) }
+    let source = try makeSource(under: root)
+    let bottle = root.appendingPathComponent("BrokenBottle", isDirectory: true)
+    try fm.createDirectory(at: bottle, withIntermediateDirectories: true)
+
+    #expect(throws: BottleBridgeInstallerError.invalidBottleDirectory(bottle.path)) {
+      _ = try BottleBridgeInstaller.makeInstallPlan(
+        bottleURL: bottle,
+        source: source,
+        fallbackSource: nil
+      )
+    }
+  }
+
+  @Test("Confirmation summary lists every target, source, and metadata path")
+  func confirmationSummaryListsPaths() throws {
+    let root = try makeRoot()
+    defer { try? fm.removeItem(at: root) }
+    let bottle = try makeBottle(named: "SummaryBottle", under: root)
+    let source = try makeSource(under: root, contents: "SUMMARY_BRIDGE")
+    let fallbackSource = root.appendingPathComponent("CrossOver/xinput1_4.dll")
+    try fm.createDirectory(
+      at: fallbackSource.deletingLastPathComponent(),
+      withIntermediateDirectories: true
+    )
+    try writeFile("WINE_XINPUT14", to: fallbackSource)
+
+    let plan = try BottleBridgeInstaller.makeInstallPlan(
+      bottleURL: bottle,
+      source: source,
+      fallbackSource: fallbackSource
+    )
+    let summary = plan.confirmationSummary
+
+    #expect(summary.contains("SummaryBottle"))
+    #expect(summary.contains(bottle.path))
+    #expect(summary.contains(source.directoryURL.path))
+    #expect(summary.contains(String(source.bridgeDllSha256.prefix(12))))
+    for target in plan.bridgeTargets {
+      #expect(summary.contains(target.path))
+    }
+    #expect(summary.contains(plan.fallbackDestinationURL.path))
+    #expect(summary.contains(fallbackSource.path))
+    #expect(summary.contains(plan.userRegURL.path))
+    #expect(summary.contains(plan.manifestURL.path))
+    #expect(summary.contains(".macxinput.bak"))
+    #expect(summary.contains("Restart CrossOver"))
+  }
+
+  @Test("Repair preserves existing backup byte-for-byte, preserves unrelated overrides, and reports healthy")
+  func repairPreservesBackupsAndUnrelatedOverrides() throws {
+    let root = try makeRoot()
+    defer { try? fm.removeItem(at: root) }
+    let bottle = try makeBottle(under: root)
+    let source = try makeSource(under: root, contents: "NEW_BRIDGE")
+    let sys32 = system32(bottle)
+
+    // Original DLLs and a pre-existing backup for xinput1_3.dll.
+    try writeFile("OLD_XINPUT14", to: sys32.appendingPathComponent("xinput1_4.dll"))
+    try writeFile("OVERWRITTEN_XINPUT13", to: sys32.appendingPathComponent("xinput1_3.dll"))
+    try writeFile("OLD_XINPUT910", to: sys32.appendingPathComponent("xinput9_1_0.dll"))
+    let existingBackup = sys32.appendingPathComponent("xinput1_3.dll.macxinput.bak")
+    try writeFile("ORIGINAL_BACKUP_BYTES", to: existingBackup)
+
+    let userReg = bottle.appendingPathComponent("user.reg")
+    let originalUserReg =
+      "WINE REGISTRY Version 2\n\n"
+      + "[Software\\\\Wine\\\\DllOverrides] 1700000000\n"
+      + "\"foo\"=\"native\"\n"
+      + "\"xinput1_4\"=\"native,builtin\"\n"
+      + "\"xinput1_3\"=\"builtin\"\n"
+      + "\"xinput9_1_0\"=\"native,builtin\"\n"
+      + "\"bar\"=\"disabled\"\n\n"
+      + "[Software\\\\Wine\\\\Other]\n"
+      + "\"xinput1_4\"=\"keepme\"\n"
+    try writeFile(originalUserReg, to: userReg)
+
+    let fallbackSource = root.appendingPathComponent("wine-xinput1_4.dll")
+    try writeFile("WINE_FALLBACK", to: fallbackSource)
+
+    let plan = try BottleBridgeInstaller.makeInstallPlan(
+      bottleURL: bottle,
+      source: source,
+      fallbackSource: fallbackSource
+    )
+    let report = try BottleBridgeInstaller.apply(plan)
+    #expect(report.status == .healthy)
+
+    // Every bridge DLL is replaced with the bundled source.
+    for name in BottleHealthChecker.bridgeDLLNames {
+      #expect(try readFile(sys32.appendingPathComponent(name)) == "NEW_BRIDGE")
+    }
+
+    // Existing backup is untouched; new backups are created for the other DLLs.
+    #expect(try readFile(existingBackup) == "ORIGINAL_BACKUP_BYTES")
+    #expect(
+      try readFile(sys32.appendingPathComponent("xinput1_4.dll.macxinput.bak"))
+        == "OLD_XINPUT14"
+    )
+    #expect(
+      try readFile(sys32.appendingPathComponent("xinput9_1_0.dll.macxinput.bak"))
+        == "OLD_XINPUT910"
+    )
+
+    // Manifest matches the install script schema.
+    let manifest = try readManifest(bottle)
+    #expect(manifest["version"] as? Int == 1)
+    #expect(manifest["bridgeDllSha256"] as? String == sha256("NEW_BRIDGE"))
+    #expect(manifest["fallbackMode"] as? String == "symlink")
+    #expect(manifest["fallbackTarget"] as? String == fallbackSource.path)
+    #expect(manifest["fallbackSha256"] as? String == sha256("WINE_FALLBACK"))
+
+    // user.reg keeps unrelated entries and sections while updating the overrides.
+    let updatedUserReg = try readFile(userReg)
+    #expect(updatedUserReg.contains(#"[Software\\Wine\\DllOverrides] 1700000000"#))
+    #expect(updatedUserReg.contains(#""foo"="native""#))
+    #expect(updatedUserReg.contains(#""bar"="disabled""#))
+    #expect(updatedUserReg.contains(#"[Software\\Wine\\Other]"#))
+    #expect(updatedUserReg.contains(#""xinput1_4"="keepme""#))
+    for name in BottleHealthChecker.dllOverrideNames {
+      #expect(
+        updatedUserReg.components(separatedBy: "\"\(name)\"=\"native,builtin\"").count - 1 == 1
+      )
+    }
+    #expect(!updatedUserReg.contains(#""xinput1_3"="builtin""#))
+    #expect(
+      try readFile(bottle.appendingPathComponent("user.reg.macxinput.bak")) == originalUserReg
+    )
+  }
+
+  @Test("Fresh install creates absent markers, user.reg, none fallback, and reports healthy")
+  func freshInstallCreatesMarkersAndUserReg() throws {
+    let root = try makeRoot()
+    defer { try? fm.removeItem(at: root) }
+    let bottle = try makeBottle(named: "FreshBottle", under: root)
+    let source = try makeSource(under: root, contents: "FRESH_BRIDGE")
+    let sys32 = system32(bottle)
+
+    let plan = try BottleBridgeInstaller.makeInstallPlan(
+      bottleURL: bottle,
+      source: source,
+      fallbackSource: nil
+    )
+    #expect(plan.fallbackAction == .none)
+
+    let report = try BottleBridgeInstaller.apply(plan)
+    #expect(report.status == .healthy)
+
+    for name in BottleHealthChecker.bridgeDLLNames {
+      #expect(try readFile(sys32.appendingPathComponent(name)) == "FRESH_BRIDGE")
+      let absent = sys32.appendingPathComponent("\(name).macxinput.absent")
+      #expect(fm.fileExists(atPath: absent.path))
+      #expect(try Data(contentsOf: absent).isEmpty)
+      #expect(!fm.fileExists(atPath: sys32.appendingPathComponent("\(name).macxinput.bak").path))
+    }
+
+    let fallbackURL = sys32.appendingPathComponent(BottleHealthChecker.fallbackDLLName)
+    #expect(!fm.fileExists(atPath: fallbackURL.path))
+
+    let userReg = bottle.appendingPathComponent("user.reg")
+    let userRegContents = try readFile(userReg)
+    let expectedOverrides = BottleHealthChecker.dllOverrideNames
+      .map { "\"\($0)\"=\"native,builtin\"" }
+      .joined(separator: "\n")
+    #expect(
+      userRegContents
+        == "WINE REGISTRY Version 2\n\n[Software\\\\Wine\\\\DllOverrides]\n\(expectedOverrides)\n"
+    )
+    #expect(
+      !fm.fileExists(atPath: bottle.appendingPathComponent("user.reg.macxinput.bak").path)
+    )
+
+    let expectedManifest =
+      "{\n"
+      + "  \"bridgeDllSha256\": \"\(sha256("FRESH_BRIDGE"))\",\n"
+      + "  \"fallbackMode\": \"none\",\n"
+      + "  \"fallbackSha256\": null,\n"
+      + "  \"fallbackTarget\": null,\n"
+      + "  \"version\": 1\n"
+      + "}\n"
+    #expect(
+      try readFile(bottle.appendingPathComponent(BottleHealthChecker.manifestName))
+        == expectedManifest
+    )
+
+    // Re-applying keeps absent markers and never creates backups over them.
+    let secondReport = try BottleBridgeInstaller.apply(plan)
+    #expect(secondReport.status == .healthy)
+    for name in BottleHealthChecker.bridgeDLLNames {
+      #expect(fm.fileExists(
+        atPath: sys32.appendingPathComponent("\(name).macxinput.absent").path
+      ))
+      #expect(!fm.fileExists(
+        atPath: sys32.appendingPathComponent("\(name).macxinput.bak").path
+      ))
+    }
+  }
+
+  @Test("Fallback action symlinks provided Wine DLL and reports healthy")
+  func fallbackSymlinkMode() throws {
+    let root = try makeRoot()
+    defer { try? fm.removeItem(at: root) }
+    let bottle = try makeBottle(under: root)
+    let source = try makeSource(under: root)
+    let fallbackSource = root.appendingPathComponent("wine/xinput1_4.dll")
+    try fm.createDirectory(
+      at: fallbackSource.deletingLastPathComponent(),
+      withIntermediateDirectories: true
+    )
+    try writeFile("WINE_SYMLINK_TARGET", to: fallbackSource)
+
+    let plan = try BottleBridgeInstaller.makeInstallPlan(
+      bottleURL: bottle,
+      source: source,
+      fallbackSource: fallbackSource
+    )
+    #expect(plan.fallbackAction == .symlink(target: fallbackSource))
+
+    let report = try BottleBridgeInstaller.apply(plan)
+    #expect(report.status == .healthy)
+
+    let fallbackURL = system32(bottle).appendingPathComponent(BottleHealthChecker.fallbackDLLName)
+    #expect(
+      try fm.destinationOfSymbolicLink(atPath: fallbackURL.path) == fallbackSource.path
+    )
+    let manifest = try readManifest(bottle)
+    #expect(manifest["fallbackMode"] as? String == "symlink")
+    #expect(manifest["fallbackTarget"] as? String == fallbackSource.path)
+    #expect(manifest["fallbackSha256"] as? String == sha256("WINE_SYMLINK_TARGET"))
+  }
+
+  @Test("Fallback action copies xinput1_4 backup when no fallback source exists")
+  func fallbackCopyFromBackupMode() throws {
+    let root = try makeRoot()
+    defer { try? fm.removeItem(at: root) }
+    let bottle = try makeBottle(under: root)
+    let source = try makeSource(under: root)
+    let backupURL = system32(bottle).appendingPathComponent("xinput1_4.dll.macxinput.bak")
+    try writeFile("BACKUP_WINE_DLL", to: backupURL)
+
+    let plan = try BottleBridgeInstaller.makeInstallPlan(
+      bottleURL: bottle,
+      source: source,
+      fallbackSource: nil
+    )
+    #expect(plan.fallbackAction == .copyFromBackup(backupURL: backupURL))
+
+    let report = try BottleBridgeInstaller.apply(plan)
+    #expect(report.status == .healthy)
+
+    let fallbackURL = system32(bottle).appendingPathComponent(BottleHealthChecker.fallbackDLLName)
+    #expect(try readFile(fallbackURL) == "BACKUP_WINE_DLL")
+    let manifest = try readManifest(bottle)
+    #expect(manifest["fallbackMode"] as? String == "copy")
+    #expect(manifest["fallbackTarget"] is NSNull)
+    #expect(manifest["fallbackSha256"] as? String == sha256("BACKUP_WINE_DLL"))
+  }
+
+  @Test("Fallback action none when neither fallback source nor backup exists")
+  func fallbackNoneMode() throws {
+    let root = try makeRoot()
+    defer { try? fm.removeItem(at: root) }
+    let bottle = try makeBottle(under: root)
+    let source = try makeSource(under: root)
+
+    let plan = try BottleBridgeInstaller.makeInstallPlan(
+      bottleURL: bottle,
+      source: source,
+      fallbackSource: nil
+    )
+    #expect(plan.fallbackAction == .none)
+
+    let report = try BottleBridgeInstaller.apply(plan)
+    #expect(report.status == .healthy)
+
+    let fallbackURL = system32(bottle).appendingPathComponent(BottleHealthChecker.fallbackDLLName)
+    #expect(!fm.fileExists(atPath: fallbackURL.path))
+    let manifest = try readManifest(bottle)
+    #expect(manifest["fallbackMode"] as? String == "none")
+    #expect(manifest["fallbackTarget"] is NSNull)
+    #expect(manifest["fallbackSha256"] is NSNull)
+  }
+
+  @Test("resolveFallbackSource honors explicit, environment, and home precedence")
+  func resolveFallbackSourcePrecedence() throws {
+    let root = try makeRoot()
+    defer { try? fm.removeItem(at: root) }
+
+    let explicit = root.appendingPathComponent("explicit.dll")
+    let envFile = root.appendingPathComponent("env.dll")
+    let home = root.appendingPathComponent("home", isDirectory: true)
+    let homeCandidate = home.appendingPathComponent(
+      "Applications/CrossOver.app/Contents/SharedSupport/CrossOver/lib/wine/x86_64-windows/xinput1_4.dll"
+    )
+    try writeFile("EXPLICIT", to: explicit)
+    try writeFile("ENV", to: envFile)
+    try fm.createDirectory(
+      at: homeCandidate.deletingLastPathComponent(),
+      withIntermediateDirectories: true
+    )
+    try writeFile("HOME", to: homeCandidate)
+
+    #expect(
+      BottleBridgeInstaller.resolveFallbackSource(
+        explicitPath: explicit.path,
+        environment: ["MACXINPUT_WINE_XINPUT14": envFile.path],
+        homeDirectory: home
+      ) == explicit
+    )
+    #expect(
+      BottleBridgeInstaller.resolveFallbackSource(
+        explicitPath: root.appendingPathComponent("missing.dll").path,
+        environment: ["MACXINPUT_WINE_XINPUT14": envFile.path],
+        homeDirectory: home
+      ) == envFile
+    )
+    #expect(
+      BottleBridgeInstaller.resolveFallbackSource(
+        explicitPath: "",
+        environment: ["MACXINPUT_WINE_XINPUT14": ""],
+        homeDirectory: home
+      ) == homeCandidate
+    )
+  }
+}
+
