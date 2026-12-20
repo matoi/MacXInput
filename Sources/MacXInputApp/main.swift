@@ -19,10 +19,10 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
   private var latestWineFeedback = WineFeedbackSnapshot()
   private var lastWineHeartbeatChange: Date?
   private var wineFeedbackTimer: Timer?
-  private var bottleHealthReports: [WinePrefixHealthReport] = []
+  private var prefixHealthReports: [WinePrefixHealthReport] = []
   private var bundledBridgeSource: BundledBridgeDLLSource?
-  private var lastBottleHealthCheck: Date?
-  private let bottleHealthCheckInterval: TimeInterval = 10
+  private var lastPrefixHealthCheck: Date?
+  private let prefixHealthCheckInterval: TimeInterval = 10
   private var configURL: URL {
     FileManager.default.homeDirectoryForCurrentUser
       .appendingPathComponent(".config/macxinput/keymap.json")
@@ -57,7 +57,7 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     manager.start()
     refreshWineFeedback()
     startWineFeedbackMonitoring()
-    refreshBottleHealth(force: true)
+    refreshPrefixHealth(force: true)
     updateStatusIcon()
   }
 
@@ -68,7 +68,7 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
   func menuNeedsUpdate(_ menu: NSMenu) {
     refreshWineFeedback()
-    refreshBottleHealth()
+    refreshPrefixHealth()
     updateStatusIcon()
     menu.removeAllItems()
 
@@ -87,23 +87,23 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     headerItem.isEnabled = false
     menu.addItem(headerItem)
 
-    let problematicBottles = bottleHealthReports.filter { $0.isInstalled && !$0.isHealthy }
-    if !problematicBottles.isEmpty {
-      for report in problematicBottles {
+    let problematicPrefixes = prefixHealthReports.filter { $0.isInstalled && !$0.isHealthy }
+    if !problematicPrefixes.isEmpty {
+      for report in problematicPrefixes {
         let isUpdateOnly = !report.issues.isEmpty && report.issues.allSatisfy {
           if case .outdatedBridgeDLL = $0 { return true }
           return false
         }
         let title = isUpdateOnly
-          ? "⚠ CrossOver Bridge Update: \(report.prefixName) — \(report.summary)"
-          : "⚠ CrossOver Bridge Issue: \(report.prefixName) — \(report.summary)"
+          ? "⚠ Wine Bridge Update: \(report.prefixName) — \(report.summary)"
+          : "⚠ Wine Bridge Issue: \(report.prefixName) — \(report.summary)"
         let warningItem = NSMenuItem(
           title: title,
           action: nil,
           keyEquivalent: ""
         )
         warningItem.toolTip = report.prefixPath
-        warningItem.submenu = makeBottleIssueMenu(for: report)
+        warningItem.submenu = makePrefixActionMenu(for: report)
         menu.addItem(warningItem)
       }
       menu.addItem(.separator())
@@ -150,6 +150,15 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     menu.addItem(.separator())
     addPlayerSlotSection(to: menu)
+    menu.addItem(.separator())
+
+    let bridgeSectionItem = NSMenuItem(
+      title: "Wine / CrossOver Bridge",
+      action: nil,
+      keyEquivalent: ""
+    )
+    bridgeSectionItem.submenu = makeWineBridgeMenu()
+    menu.addItem(bridgeSectionItem)
     menu.addItem(.separator())
 
     let connectedSnapshots = latestSnapshots.filter { $0.errorMessage == nil }
@@ -207,44 +216,138 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
   }
 
-  private func makeBottleIssueMenu(for report: WinePrefixHealthReport) -> NSMenu {
+  private func makeWineBridgeMenu() -> NSMenu {
     let submenu = NSMenu()
 
-    let bottleItem = NSMenuItem(
-      title: "Bottle: \(report.prefixPath)",
-      action: nil,
-      keyEquivalent: ""
-    )
-    bottleItem.isEnabled = false
-    submenu.addItem(bottleItem)
-
-    let issuesItem = NSMenuItem(
-      title: "Issues: \(report.summary)",
-      action: nil,
-      keyEquivalent: ""
-    )
-    issuesItem.isEnabled = false
-    submenu.addItem(issuesItem)
-
-    submenu.addItem(.separator())
-
     if bundledBridgeSource != nil {
-      let reinstallItem = NSMenuItem(
-        title: "Reinstall Bridge in \"\(report.prefixName)\"...",
-        action: #selector(confirmReinstallBridge(_:)),
+      let installItem = NSMenuItem(
+        title: "Install Bridge to Wine Prefix...",
+        action: #selector(selectAndInstallWinePrefix),
         keyEquivalent: ""
       )
-      reinstallItem.target = self
-      reinstallItem.representedObject = report.prefixPath
-      submenu.addItem(reinstallItem)
+      installItem.target = self
+      submenu.addItem(installItem)
     } else {
       let unavailableItem = NSMenuItem(
-        title: "Bundled bridge DLLs unavailable — run ./Scripts/install-wine-dll.sh install \"\(report.prefixName)\"",
+        title: "Install Bridge to Wine Prefix (Bundled DLLs Unavailable)",
         action: nil,
         keyEquivalent: ""
       )
       unavailableItem.isEnabled = false
       submenu.addItem(unavailableItem)
+    }
+
+    submenu.addItem(.separator())
+
+    if prefixHealthReports.isEmpty {
+      let emptyItem = NSMenuItem(
+        title: "No Wine prefixes discovered",
+        action: nil,
+        keyEquivalent: ""
+      )
+      emptyItem.isEnabled = false
+      submenu.addItem(emptyItem)
+    } else {
+      for report in prefixHealthReports {
+        let badge: String
+        switch report.status {
+        case .healthy:
+          badge = "[OK]"
+        case .notInstalled:
+          badge = "[Not Installed]"
+        case .issues:
+          let isUpdateOnly = !report.issues.isEmpty && report.issues.allSatisfy {
+            if case .outdatedBridgeDLL = $0 { return true }
+            return false
+          }
+          badge = isUpdateOnly ? "[Update]" : "[Issue]"
+        }
+        let item = NSMenuItem(
+          title: "\(badge) \(report.prefixName)",
+          action: nil,
+          keyEquivalent: ""
+        )
+        item.toolTip = report.prefixPath
+        item.submenu = makePrefixActionMenu(for: report)
+        submenu.addItem(item)
+      }
+    }
+
+    return submenu
+  }
+
+  private func makePrefixActionMenu(for report: WinePrefixHealthReport) -> NSMenu {
+    let submenu = NSMenu()
+
+    let pathItem = NSMenuItem(
+      title: "Prefix: \(report.prefixPath)",
+      action: nil,
+      keyEquivalent: ""
+    )
+    pathItem.isEnabled = false
+    submenu.addItem(pathItem)
+
+    let kindDescription = report.kind == .crossoverBottle
+      ? "CrossOver Bottle"
+      : "Generic Wine Prefix"
+    let kindItem = NSMenuItem(
+      title: "Kind: \(kindDescription)",
+      action: nil,
+      keyEquivalent: ""
+    )
+    kindItem.isEnabled = false
+    submenu.addItem(kindItem)
+
+    let statusText: String
+    switch report.status {
+    case .healthy:
+      statusText = "Healthy"
+    case .notInstalled:
+      statusText = "Not Installed"
+    case .issues:
+      statusText = report.summary
+    }
+    let statusItem = NSMenuItem(
+      title: "Status: \(statusText)",
+      action: nil,
+      keyEquivalent: ""
+    )
+    statusItem.isEnabled = false
+    submenu.addItem(statusItem)
+
+    submenu.addItem(.separator())
+
+    if bundledBridgeSource != nil {
+      let installItem = NSMenuItem(
+        title: report.isInstalled
+          ? "Reinstall / Update Bridge in \"\(report.prefixName)\"..."
+          : "Install Bridge in \"\(report.prefixName)\"...",
+        action: #selector(confirmInstallOrReinstallBridge(_:)),
+        keyEquivalent: ""
+      )
+      installItem.target = self
+      installItem.representedObject = report.prefixPath
+      installItem.tag = report.isInstalled ? 1 : 0
+      submenu.addItem(installItem)
+    } else {
+      let unavailableItem = NSMenuItem(
+        title: "Bundled bridge DLLs unavailable — run ./Scripts/install-wine-dll.sh install \"\(report.prefixPath)\"",
+        action: nil,
+        keyEquivalent: ""
+      )
+      unavailableItem.isEnabled = false
+      submenu.addItem(unavailableItem)
+    }
+
+    if report.isInstalled {
+      let uninstallItem = NSMenuItem(
+        title: "Uninstall Bridge from \"\(report.prefixName)\"...",
+        action: #selector(confirmUninstallBridge(_:)),
+        keyEquivalent: ""
+      )
+      uninstallItem.target = self
+      uninstallItem.representedObject = report.prefixPath
+      submenu.addItem(uninstallItem)
     }
 
     return submenu
@@ -278,7 +381,7 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     submenu.addItem(keyboardItem)
 
     let crossoverItem = NSMenuItem(
-      title: "CrossOver XInput (Shared Memory)",
+      title: "Wine / CrossOver XInput (Shared Memory)",
       action: #selector(selectControllerMode(_:)),
       keyEquivalent: ""
     )
@@ -503,10 +606,10 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
   private func updateStatusIcon() {
     guard let button = statusItem?.button else { return }
-    let hasBottleIssues = bottleHealthReports.contains { $0.isInstalled && !$0.isHealthy }
+    let hasPrefixIssues = prefixHealthReports.contains { $0.isInstalled && !$0.isHealthy }
     let hasActive = globalEnabled && latestSnapshots.contains { $0.errorMessage == nil && $0.isEnabled }
     let symbolName: String
-    if hasBottleIssues {
+    if hasPrefixIssues {
       symbolName = "exclamationmark.triangle.fill"
     } else {
       symbolName = hasActive ? "gamecontroller.fill" : "gamecontroller"
@@ -517,34 +620,81 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     button.appearsDisabled = !globalEnabled
   }
 
-  private func refreshBottleHealth(force: Bool = false) {
+  private func refreshPrefixHealth(force: Bool = false) {
     let now = Date()
-    if !force, let lastBottleHealthCheck,
-       now.timeIntervalSince(lastBottleHealthCheck) < bottleHealthCheckInterval {
+    if !force, let lastPrefixHealthCheck,
+       now.timeIntervalSince(lastPrefixHealthCheck) < prefixHealthCheckInterval {
       return
     }
-    lastBottleHealthCheck = now
-    bottleHealthReports = WinePrefixHealthChecker.inspectAllInstalledPrefixes(
+    lastPrefixHealthCheck = now
+    prefixHealthReports = WinePrefixHealthChecker.inspectAllDiscoveredPrefixes(
       crossOverBottlesDirectory: WinePrefixHealthChecker.defaultCrossOverBottlesDirectory(),
+      registryURL: WinePrefixRegistry.defaultRegistryURL(),
       expectedBridgeSha256: bundledBridgeSource?.bridgeDllSha256
     )
   }
 
-  @objc private func confirmReinstallBridge(_ sender: NSMenuItem) {
-    guard let bottlePath = sender.representedObject as? String,
-          let source = bundledBridgeSource else { return }
+  @objc private func selectAndInstallWinePrefix() {
+    guard let source = bundledBridgeSource else { return }
 
     NSApp.activate(ignoringOtherApps: true)
 
+    let panel = NSOpenPanel()
+    panel.canChooseDirectories = true
+    panel.canChooseFiles = true
+    panel.allowsMultipleSelection = false
+    panel.showsHiddenFiles = true
+    panel.message =
+      "Select a Wine prefix folder (containing drive_c/windows/system32) or a Wineskin/Kegworks .app wrapper."
+    panel.prompt = "Select Prefix"
+    guard panel.runModal() == .OK, let selectedURL = panel.url else { return }
+
+    guard let resolvedURL = WinePrefixBridgeInstaller.resolvePrefixURL(from: selectedURL) else {
+      let alert = NSAlert()
+      alert.messageText = "Not a Valid Wine Prefix"
+      alert.informativeText =
+        "Selected path does not contain drive_c/windows/system32:\n\(selectedURL.path)"
+      alert.alertStyle = .warning
+      alert.runModal()
+      return
+    }
+
+    let alreadyInstalled = WinePrefixHealthChecker.inspectPrefix(at: resolvedURL).isInstalled
+    presentInstallConfirmationAndApply(
+      prefixURL: resolvedURL,
+      source: source,
+      isReinstall: alreadyInstalled
+    )
+  }
+
+  @objc private func confirmInstallOrReinstallBridge(_ sender: NSMenuItem) {
+    guard let prefixPath = sender.representedObject as? String,
+          let source = bundledBridgeSource else { return }
+
+    NSApp.activate(ignoringOtherApps: true)
+    presentInstallConfirmationAndApply(
+      prefixURL: URL(fileURLWithPath: prefixPath, isDirectory: true),
+      source: source,
+      isReinstall: sender.tag == 1
+    )
+  }
+
+  private func presentInstallConfirmationAndApply(
+    prefixURL: URL,
+    source: BundledBridgeDLLSource,
+    isReinstall: Bool
+  ) {
     let plan: WinePrefixInstallPlan
     do {
       plan = try WinePrefixBridgeInstaller.makeInstallPlan(
-        prefixURL: URL(fileURLWithPath: bottlePath, isDirectory: true),
+        prefixURL: prefixURL,
         source: source
       )
     } catch {
       let alert = NSAlert()
-      alert.messageText = "Failed to Prepare Bridge Reinstall"
+      alert.messageText = isReinstall
+        ? "Failed to Prepare Bridge Reinstall"
+        : "Failed to Prepare Bridge Installation"
       alert.informativeText = error.localizedDescription
       alert.alertStyle = .warning
       alert.runModal()
@@ -552,34 +702,89 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     let confirmation = NSAlert()
-    confirmation.messageText = "Reinstall MacXInput Bridge in \"\(plan.prefixName)\"?"
+    confirmation.messageText = isReinstall
+      ? "Reinstall MacXInput Bridge in \"\(plan.prefixName)\"?"
+      : "Install MacXInput Bridge in \"\(plan.prefixName)\"?"
     confirmation.informativeText = plan.confirmationSummary
     confirmation.alertStyle = .warning
-    confirmation.addButton(withTitle: "Reinstall Bridge")
+    confirmation.addButton(withTitle: isReinstall ? "Reinstall Bridge" : "Install Bridge")
     confirmation.addButton(withTitle: "Cancel")
     guard confirmation.runModal() == .alertFirstButtonReturn else { return }
 
     do {
       let postReport = try WinePrefixBridgeInstaller.apply(plan)
-      refreshBottleHealth(force: true)
+      refreshPrefixHealth(force: true)
       updateStatusIcon()
       if postReport.isHealthy {
         let alert = NSAlert()
-        alert.messageText = "MacXInput Bridge Reinstalled"
+        alert.messageText = isReinstall
+          ? "MacXInput Bridge Reinstalled"
+          : "MacXInput Bridge Installed"
+        let actionWord = isReinstall ? "Reinstalled" : "Installed"
         alert.informativeText =
-          "Reinstalled the MacXInput bridge in:\n\(postReport.prefixPath)\n\nRestart CrossOver and any running games for the changes to take effect."
+          "\(actionWord) the MacXInput bridge in:\n\(postReport.prefixPath)\n\nRestart Wine/CrossOver and any running games for the changes to take effect."
         alert.alertStyle = .informational
         alert.runModal()
       } else {
         let alert = NSAlert()
-        alert.messageText = "Bridge Reinstall Completed with Issues"
+        alert.messageText = isReinstall
+          ? "Bridge Reinstall Completed with Issues"
+          : "Bridge Install Completed with Issues"
         alert.informativeText = postReport.summary
         alert.alertStyle = .warning
         alert.runModal()
       }
     } catch {
       let alert = NSAlert()
-      alert.messageText = "Failed to Reinstall Bridge"
+      alert.messageText = isReinstall
+        ? "Failed to Reinstall Bridge"
+        : "Failed to Install Bridge"
+      alert.informativeText = error.localizedDescription
+      alert.alertStyle = .warning
+      alert.runModal()
+    }
+  }
+
+  @objc private func confirmUninstallBridge(_ sender: NSMenuItem) {
+    guard let prefixPath = sender.representedObject as? String else { return }
+
+    NSApp.activate(ignoringOtherApps: true)
+
+    let plan: WinePrefixUninstallPlan
+    do {
+      plan = try WinePrefixBridgeInstaller.makeUninstallPlan(
+        prefixURL: URL(fileURLWithPath: prefixPath, isDirectory: true)
+      )
+    } catch {
+      let alert = NSAlert()
+      alert.messageText = "Failed to Prepare Bridge Uninstall"
+      alert.informativeText = error.localizedDescription
+      alert.alertStyle = .warning
+      alert.runModal()
+      return
+    }
+
+    let confirmation = NSAlert()
+    confirmation.messageText = "Uninstall MacXInput Bridge from \"\(plan.prefixName)\"?"
+    confirmation.informativeText = plan.confirmationSummary
+    confirmation.alertStyle = .warning
+    confirmation.addButton(withTitle: "Uninstall Bridge")
+    confirmation.addButton(withTitle: "Cancel")
+    guard confirmation.runModal() == .alertFirstButtonReturn else { return }
+
+    do {
+      let postReport = try WinePrefixBridgeInstaller.apply(plan)
+      refreshPrefixHealth(force: true)
+      updateStatusIcon()
+      let alert = NSAlert()
+      alert.messageText = "MacXInput Bridge Uninstalled"
+      alert.informativeText =
+        "Uninstalled the MacXInput bridge from:\n\(postReport.prefixPath)\n\nRestart Wine/CrossOver and any running games for the changes to take effect."
+      alert.alertStyle = .informational
+      alert.runModal()
+    } catch {
+      let alert = NSAlert()
+      alert.messageText = "Failed to Uninstall Bridge"
       alert.informativeText = error.localizedDescription
       alert.alertStyle = .warning
       alert.runModal()
