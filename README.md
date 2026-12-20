@@ -56,9 +56,20 @@ Allows 64-bit Windows games inside CrossOver/Wine (such as *Street Fighter 6*) t
    # ./Scripts/install-wine-dll.sh uninstall Steam
    # ./Scripts/install-wine-dll.sh uninstall --all
    ```
-   *(Using `native,builtin` keeps 32-bit Steam working with Wine's builtin 32-bit DLLs while 64-bit games use the native bridge DLL. The installer also links `xinput1_4_wine.dll` so macOS-paired wireless controllers handled natively by CrossOver/Wine keep working and are merged into free XInput player slots alongside MacXInput controllers. The menu bar app displays a warning if an installed bottle's bridge is overwritten or has a broken fallback link.)*
+   *(Using `native,builtin` keeps 32-bit Steam working with Wine's builtin 32-bit DLLs while 64-bit games use the native bridge DLL. The installer also links `xinput1_4_wine.dll` so macOS-paired wireless controllers handled natively by CrossOver/Wine keep working and are merged into free XInput player slots alongside MacXInput controllers. `./Scripts/build-app.sh` bundles the built bridge DLLs into `MacXInput.app/Contents/Resources/wine-dll/`, and the menu bar app warns if an installed bottle's bridge is overwritten, outdated relative to the app's bundled DLLs, or has a broken fallback link.)*
 3. In Steam, disable **Steam Input** (in the game's Properties > Controller, and in Steam's Controller settings if needed). Besides preventing double input, leaving Steam Input enabled under CrossOver with MSync can cause `steam.exe` / `winedevice.exe` to hang on exit and remain orphaned.
 4. In the `MacXInput.app` menu bar, open the target controller under **Controllers** and select **CrossOver XInput (Shared Memory)**.
+
+> [!IMPORTANT]
+> **When a game stops seeing your controller (`modified bridge DLL` / `outdated bridge DLL`):**
+> First-run game installers (such as DirectX June 2010 Redistributable / `UE4PrereqSetup`) or CrossOver updates can overwrite bridge DLLs inside a bottle. Because DirectX Redistributable overwrites only `xinput1_3.dll`, a game using `xinput1_4.dll` (e.g. *Street Fighter 6*) can keep working while a game using `xinput1_3.dll` (e.g. Unreal Engine 4 titles such as *Stellar Blade*) stops responding completely.
+>
+> - Check the `MacXInput.app` menu bar for `⚠ CrossOver Bridge Issue` / `⚠ CrossOver Bridge Update`, or run `./Scripts/install-wine-dll.sh status`.
+> - To repair or update a bottle, open the warning item's submenu and choose **Reinstall Bridge in "<Bottle>"...** (a confirmation dialog lists the exact bottle path, source DLLs, and target files before writing anything), or run:
+>   ```bash
+>   ./Scripts/install-wine-dll.sh install <bottle>   # or --all
+>   ```
+> - Existing `.macxinput.bak` backups are preserved. Restart CrossOver and any running games for the restored DLLs to take effect.
 
 > [!NOTE]
 > **CrossOver + Steam exit behavior (not caused by MacXInput):**

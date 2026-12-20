@@ -24,11 +24,18 @@ record "[5/5] Full verification: MacXInput.app release bundle & codesign"
 APP_BUNDLE="${ROOT_DIR}/.build/MacXInput.app"
 PLIST="${APP_BUNDLE}/Contents/Info.plist"
 EXEC_BIN="${APP_BUNDLE}/Contents/MacOS/MacXInputApp"
+BUNDLED_DLL_DIR="${APP_BUNDLE}/Contents/Resources/wine-dll"
 
 [[ -x "${EXEC_BIN}" ]]
 [[ -f "${PLIST}" ]]
+for dll in xinput1_4.dll xinput1_3.dll xinput9_1_0.dll; do
+  [[ -f "${BUNDLED_DLL_DIR}/${dll}" ]]
+  cmp -s "${ROOT_DIR}/.build/wine-dll/${dll}" "${BUNDLED_DLL_DIR}/${dll}"
+done
 
 {
+  echo "--- bundled wine-dll ---"
+  ls -la "${BUNDLED_DLL_DIR}"
   echo "--- plutil -lint ---"
   plutil -lint "${PLIST}"
   echo "--- codesign --verify ---"
